@@ -1,0 +1,81 @@
+name: Android signed release
+on:
+  workflow_dispatch:
+    inputs:
+      acceptance_verified:
+        description: Confirm real-device P0 and release acceptance has passed
+        type: boolean
+        default: false
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: android-signed-release
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main' && inputs.acceptance_verified
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.13'
+      - uses: android-actions/setup-android@v4.0.3
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;35.0.0'
+      - name: Verify and build
+        run: gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
+      - name: Sign and verify APK
+        shell: bash
+        env:
+          SIGNING_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          SIGNING_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in SIGNING_KEYSTORE SIGNING_STORE_PASSWORD SIGNING_ALIAS SIGNING_KEY_PASSWORD; do
+            if [[ -z "${!name:-}" ]]; then echo "::error::Missing required Android signing secret: $name"; exit 1; fi
+          done
+          umask 077
+          keyfile=$(mktemp)
+          trap 'rm -f "$keyfile"' EXIT
+          printf '%s' "$SIGNING_KEYSTORE" | base64 --decode > "$keyfile"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          mkdir -p dist
+          "$tools/zipalign" -f 4 app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" sign --ks "$keyfile" --ks-key-alias "$SIGNING_ALIAS" --ks-pass env:SIGNING_STORE_PASSWORD --key-pass env:SIGNING_KEY_PASSWORD --out dist/CainiaoPackages-Android.apk "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" verify --verbose dist/CainiaoPackages-Android.apk
+          (cd dist && sha256sum CainiaoPackages-Android.apk > CainiaoPackages-Android.apk.sha256)
+          "$tools/aapt" dump badging dist/CainiaoPackages-Android.apk > "$RUNNER_TEMP/apk-version.txt"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: CainiaoPackages-Android-signed
+          path: dist/
+          if-no-files-found: error
+      - name: Publish signed release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n "s/.*versionName='\([^']*\)'.*/\1/p" "$RUNNER_TEMP/apk-version.txt")
+          build=$(sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" "$RUNNER_TEMP/apk-version.txt")
+          [[ "$version" =~ ^[0-9]+(\.[0-9]+){1,2}$ && "$build" =~ ^[0-9]+$ ]]
+          tag="v$version-build$build"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release already exists; increment versionCode and versionName before a new release."
+            exit 1
+          fi
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" == "$GITHUB_SHA" ]]
+          gh release create "$tag" dist/CainiaoPackages-Android.apk dist/CainiaoPackages-Android.apk.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "CainiaoPackages Android $version" --generate-notes --latest

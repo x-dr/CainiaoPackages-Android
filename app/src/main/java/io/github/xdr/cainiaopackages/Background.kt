@@ -34,7 +34,7 @@ object ParcelNotifications {
         val previous=old.associateBy{it.mailNo}
         val count=fresh.count{p->p.arrived && (previous[p.mailNo]?.arrived!=true || (p.pickup.isNotBlank()&&previous[p.mailNo]?.pickup!=p.pickup))}
         if(count==0) return
-        val manager=c.getSystemService(NotificationManager::class.java)
+        val manager=c.getSystemService(NotificationManager::class.java)?:return
         manager.createNotificationChannel(NotificationChannel(CHANNEL,"包裹到站",NotificationManager.IMPORTANCE_DEFAULT))
         val open=PendingIntent.getActivity(c,0,Intent(c,MainActivity::class.java),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val n=NotificationCompat.Builder(c,CHANNEL).setSmallIcon(android.R.drawable.ic_dialog_info)

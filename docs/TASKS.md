@@ -10,6 +10,6 @@
 | P3-01 | 高级筛选、搜索、亲友、手动查件、归档 | 实现，待 CI / 真机 |
 | P4-01 | WorkManager、到站通知、登出清理 | 实现，待 CI / 真机 |
 | P5-01 | 原生 RemoteViews 桌面小组件 | 实现，待 CI / 真机 |
-| P6-01 | 固定 release 签名、GitHub Releases | 待密钥与 P0 门禁 |
+| P6-01 | 固定 release 签名、GitHub Releases | 发布工作流已实现，待签名密钥与 P0 真机门禁 |
 
 不宣称真实接口或通知已验证。JSON 缓存适合当前最多约 500 条包裹，Room 与 Glance 后续按需求引入。

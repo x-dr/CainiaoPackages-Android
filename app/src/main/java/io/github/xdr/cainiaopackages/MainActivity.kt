@@ -57,7 +57,7 @@ class MainActivity:ComponentActivity(){
 }
 private fun copy(c:Context,value:String){
     if(value.isBlank()) return
-    c.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("包裹信息",value))
+    (c.getSystemService(ClipboardManager::class.java) ?: return).setPrimaryClip(ClipData.newPlainText("包裹信息",value))
     if(Build.VERSION.SDK_INT<33) Toast.makeText(c,"已复制",Toast.LENGTH_SHORT).show()
 }
 private fun message(e:Exception)=when(e){is SessionRequired->e.message.orEmpty();is ApiFailure->e.message.orEmpty();else->"网络或本地数据异常，请稍后重试"}
@@ -149,7 +149,7 @@ private fun ParcelApp(){
                     if(tab==Tab.MANUAL){
                         item{OutlinedButton(onClick={queryOpen=true},modifier=Modifier.fillMaxWidth()){Text("添加手动查件")}}
                         items(snapshot?.manual.orEmpty(),key={it.mailNo}){m->
-                            Card(Modifier.fillMaxWidth(),onClick={queryOpen=true}){
+                            Card(onClick={queryOpen=true},modifier=Modifier.fillMaxWidth()){
                                 Column(Modifier.padding(14.dp)){Text(m.mailNo,fontFamily=FontFamily.Monospace);Text(m.trace.company+" "+m.trace.status);Text(m.trace.nodes.firstOrNull()?.text.orEmpty(),maxLines=2)}
                             }
                         }
