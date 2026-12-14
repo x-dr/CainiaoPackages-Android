@@ -6,6 +6,9 @@ import org.json.JSONObject
 import java.util.Locale
 
 @Serializable
+enum class Channel(val label:String){TAOBAO("淘宝"),ZTO("中通"),YTO("圆通")}
+
+@Serializable
 data class Parcel(
     val mailNo: String, val company: String = "", val status: String = "",
     val statusCode: String = "", val title: String = "", val image: String = "",
@@ -16,8 +19,11 @@ data class Parcel(
     val latest: String = "", val updated: String = "", val signedAt: String = "",
     val consignAt: String = "", val address: String = "", val stationAddress: String = "",
     val stationPhone: String = "", val courierPhone: String = "", val officeTime: String = "",
-    val trade: String = "", val quantity: Int = 0
+    val trade: String = "", val quantity: Int = 0,
+    val channels:Set<Channel> = setOf(Channel.TAOBAO),val sent:Boolean=false,
+    val sender:String="",val courier:String="",val createdAt:String=""
 ) {
+    val id get() = mailNo.uppercase(Locale.ROOT)+if(sent) "-sent" else ""
     val signed: Boolean get() {
         if (listOf("未签收","待签收","拒签","拒收","拒绝签收","签收失败","签收异常","签收中","未妥投","未取件","待取件","待确认签收").any { status.contains(it) }) return false
         return statusCode.uppercase(Locale.ROOT) in setOf("SIGN","SIGNED","DELIVERED","FINISH","FINISHED","DONE","RECEIVED") ||
@@ -27,10 +33,10 @@ data class Parcel(
     val friend get() = relation == "1"
     val recipient get() = listOf(receiver,remark,phone).filter(String::isNotBlank).joinToString(" · ")
     val label get() = if (signed) "已签收" else status.ifBlank { if (arrived) "待取件" else statusCode.ifBlank { "状态未知" } }
-    val searchable get() = listOf(mailNo,company,title,shop,pickup,station,recipient,sourceName,route,latest)
+    val searchable get() = listOf(mailNo,company,title,shop,pickup,station,recipient,sourceName,route,latest,sender,courier,channels.joinToString("+"){it.label})
     fun fields(): List<Pair<String,String>> = listOf(
         "运单号" to mailNo,"快递公司" to company,"状态" to label,"商品" to title,"店铺" to shop,
-        "来源" to sourceName,"收件人" to receiver,"绑定备注" to remark,"收件号码" to phone,
+        "来源" to sourceName,"数据渠道" to channels.joinToString("+"){it.label},"寄件方" to sender,"快递员姓名" to courier,"订单创建时间" to createdAt,"类型" to if(sent) "寄件" else if(friend) "亲友件" else "收件","收件人" to receiver,"绑定备注" to remark,"收件号码" to phone,
         "线路" to route,"收件地址" to address,"驿站" to station,"驿站地址" to stationAddress,
         "驿站电话" to stationPhone,"快递员电话" to courierPhone,"驿站营业" to officeTime,
         "揽收时间" to consignAt,"签收时间" to signedAt,"更新时间" to updated,
@@ -104,7 +110,7 @@ enum class FilterGroup(val label:String) {
         val icon=p.sourceIcon.uppercase(Locale.ROOT)
         val list=when(this) {
             KIND -> buildList {
-                if(icon in setOf("SEND","SENDER")||platform=="GENERAL_SENDER") add("寄件")
+                if(p.sent||icon in setOf("SEND","SENDER")||platform=="GENERAL_SENDER") add("寄件")
                 else if(icon in setOf("RECEIVE","RECEIVER")||platform in setOf("GENERAL_RECEIVER","STATIONUNTAO")||(platform in setOf("TAOBAO","TMALL","XIANYU","XIAOHONGSHU")&&p.relation.isNotBlank())) add("收件")
                 if(!p.signed && (code in setOf("STAGNANT","STALLED")||p.status.contains("停滞")||p.status.contains("滞留"))) add("停滞件")
             }.ifEmpty{listOf("未识别")}

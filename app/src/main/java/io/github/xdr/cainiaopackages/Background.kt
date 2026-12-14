@@ -46,7 +46,7 @@ object ParcelNotifications {
 }
 class RefreshWorker(c:Context,p:WorkerParameters):CoroutineWorker(c,p) {
     override suspend fun doWork():Result {
-        if(!ParcelNotifications.enabled(applicationContext)||MtopClient.accountKey()==null) return Result.success()
+        if(!ParcelNotifications.enabled(applicationContext)||!ParcelRepository.hasAccounts(applicationContext)) return Result.success()
         return try { ParcelRepository.refresh(applicationContext);Result.success() }
         catch(e:CancellationException){throw e}
         catch(_:SessionRequired){Result.success()}
@@ -69,7 +69,7 @@ class ParcelWidget:AppWidgetProvider(){
         }
         private fun render(c:Context,m:AppWidgetManager,id:Int){
             val snapshot=ParcelRepository.cached(c)
-            val ready=snapshot?.parcels.orEmpty().filter{it.arrived}.sortedByDescending{it.updated}
+            val ready=snapshot?.parcels.orEmpty().filter{it.arrived&&!it.sent}.sortedByDescending{it.updated}
             val width=m.getAppWidgetOptions(id).getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH,110)
             val limit=if(width>=220) 4 else 2
             val views=RemoteViews(c.packageName,R.layout.parcel_widget)

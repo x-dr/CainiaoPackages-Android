@@ -1,0 +1,233 @@
+package io.github.xdr.cainiaopackages
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.AtomicFile
+import android.util.Base64
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import org.json.JSONTokener
+import java.io.File
+import java.security.KeyStore
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import java.time.ZonedDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+data class CarrierCredential(val id:String,val phone:String,val token:String)
+object CarrierCredentials {
+    private fun file(c:Context,ch:Channel)=AtomicFile(File(c.noBackupFilesDir,"credential-"+ch.name))
+    private fun alias(ch:Channel)="parcel-credential-"+ch.name
+    private fun key(ch:Channel):SecretKey {
+        val ks=KeyStore.getInstance("AndroidKeyStore").apply{load(null)}
+        (ks.getKey(alias(ch),null) as? SecretKey)?.let{return it}
+        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES,"AndroidKeyStore").apply{
+            init(KeyGenParameterSpec.Builder(alias(ch),KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setKeySize(256).build())
+        }.generateKey()
+    }
+    @Synchronized fun load(c:Context,ch:Channel):CarrierCredential? {
+        if(ch==Channel.TAOBAO)return null
+        return runCatching{
+            val raw=JSONObject(file(c,ch).readFully().decodeToString())
+            val cipher=Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE,key(ch),GCMParameterSpec(128,Base64.decode(raw.getString("iv"),Base64.NO_WRAP)))
+            val data=JSONObject(cipher.doFinal(Base64.decode(raw.getString("data"),Base64.NO_WRAP)).decodeToString())
+            CarrierCredential(data.getString("id"),data.getString("phone"),data.getString("token"))
+        }.getOrNull()
+    }
+    @Synchronized private fun save(c:Context,ch:Channel,value:CarrierCredential){
+        val cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.ENCRYPT_MODE,key(ch))
+        val data=JSONObject().put("id",value.id).put("phone",value.phone).put("token",value.token)
+        val raw=JSONObject().put("iv",Base64.encodeToString(cipher.iv,Base64.NO_WRAP))
+            .put("data",Base64.encodeToString(cipher.doFinal(data.toString().encodeToByteArray()),Base64.NO_WRAP))
+        val f=file(c,ch);val out=f.startWrite()
+        try{out.write(raw.toString().encodeToByteArray());f.finishWrite(out)}catch(t:Throwable){f.failWrite(out);throw t}
+    }
+    @Synchronized fun login(c:Context,ch:Channel,phone:String,token:String){
+        require(ch!=Channel.TAOBAO&&phone.length==11&&token.isNotBlank())
+        save(c,ch,CarrierCredential(UUID.randomUUID().toString(),phone,token))
+    }
+    @Synchronized fun rotate(c:Context,ch:Channel,old:CarrierCredential,token:String){
+        val current=load(c,ch)
+        if(current?.id==old.id&&current.token==old.token&&token.isNotBlank())save(c,ch,current.copy(token=token))
+    }
+    @Synchronized fun clear(c:Context,ch:Channel){file(c,ch).delete()}
+}
+
+private class SessionCookies:CookieJar {
+    private val cookies=mutableListOf<Cookie>()
+    @Synchronized override fun saveFromResponse(url:HttpUrl,cookies:List<Cookie>){
+        for(cookie in cookies){
+            this.cookies.removeAll{it.name==cookie.name&&it.domain==cookie.domain&&it.path==cookie.path}
+            if(cookie.expiresAt>System.currentTimeMillis())this.cookies.add(cookie)
+        }
+    }
+    @Synchronized override fun loadForRequest(url:HttpUrl):List<Cookie>{
+        cookies.removeAll{it.expiresAt<=System.currentTimeMillis()}
+        return cookies.filter{it.matches(url)}
+    }
+}
+class CarrierSessionRequired(val channel:Channel):Exception(channel.label+"登录已过期，请重新登录")
+class CarrierClient(private val c:Context,private val ch:Channel){
+    private val base=when(ch){Channel.ZTO->"https://hdgateway.zto.com";Channel.YTO->"https://www.yto.net.cn";else->error("Unsupported channel")}
+    private val ua="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+    private val http=OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+        .cookieJar(SessionCookies()).connectTimeout(15,TimeUnit.SECONDS).readTimeout(20,TimeUnit.SECONDS).callTimeout(25,TimeUnit.SECONDS).build()
+    private val media="application/json".toMediaType()
+    private var warmed=false
+    private data class Reply(val json:Any,val token:String)
+    private suspend fun request(path:String,body:Any?=null,query:Map<String,String> = emptyMap(),auth:Boolean=true,get:Boolean=false):Reply=withContext(Dispatchers.IO){
+        val credential=if(auth)CarrierCredentials.load(c,ch)?:throw CarrierSessionRequired(ch) else null
+        val url=(base+path).toHttpUrl().newBuilder().apply{query.forEach{(k,v)->addQueryParameter(k,v)}}.build()
+        val builder=Request.Builder().url(url).header("User-Agent",ua).header("Accept","application/json, text/plain, */*")
+            .header("Referer",if(ch==Channel.ZTO)"https://www.zto.com/" else "$base/")
+        if(ch==Channel.YTO)builder.header("source","PC")
+        if(credential!=null)builder.header(if(ch==Channel.ZTO)"x-token" else "jwt-token",credential.token)
+        if(get)builder.get() else builder.post((body?.toString()?: "").toRequestBody(if(body!=null)media else null))
+        http.newCall(builder.build()).execute().use{r->
+            if(r.code==401)throw CarrierSessionRequired(ch)
+            if(!r.isSuccessful)throw ApiFailure(ch.label+"请求失败（HTTP "+r.code+"）")
+            val parsed=try{JSONTokener(r.body?.string().orEmpty()).nextValue()}catch(_:Exception){throw ApiFailure(ch.label+"接口返回格式异常")}
+            if(parsed !is JSONObject && parsed !is JSONArray)throw ApiFailure(ch.label+"接口返回格式异常")
+            val dict=parsed as? JSONObject
+            val code=dict?.str("statusCode","code").orEmpty()
+            if((ch==Channel.ZTO&&code=="S208")||(ch==Channel.YTO&&code=="10001"))throw CarrierSessionRequired(ch)
+            if(ch==Channel.ZTO&&dict?.opt("status")!=true)throw ApiFailure("中通接口拒绝请求，请检查账号或官方验证")
+            if(ch==Channel.YTO&&(code !in setOf("","0","200","success","SUCCESS")||dict?.opt("success")==false||dict?.opt("status")==false))
+                throw ApiFailure("圆通接口拒绝请求，请检查验证码或账号状态")
+            val token=r.header("jwt-token").orEmpty()
+            coroutineContext.ensureActive()
+            if(credential!=null && token.isNotBlank()&&ch==Channel.YTO)CarrierCredentials.rotate(c,ch,credential,token)
+            Reply(parsed,token)
+        }
+    }
+    private fun find(value:Any?,keys:Set<String>,depth:Int=0):String{
+        if(depth>6)return ""
+        return when(value){
+            is JSONObject->keys.firstNotNullOfOrNull{k->value.str(k).takeIf{it.isNotBlank()}}
+                ?:value.keys().asSequence().map{find(value.opt(it),keys,depth+1)}.firstOrNull{it.isNotBlank()}.orEmpty()
+            is JSONArray->(0 until value.length()).asSequence().map{find(value.opt(it),keys,depth+1)}.firstOrNull{it.isNotBlank()}.orEmpty()
+            else->""
+        }
+    }
+    suspend fun passwordLogin(phone:String,password:String){
+        require(ch==Channel.ZTO)
+        val json=request("/auth_account_loginByPassword",JSONObject().put("userName",phone).put("password",password).put("isAgainBind",false),auth=false).json
+        val token=find(json,setOf("token"))
+        if(token.isBlank())throw ApiFailure("中通未返回登录凭据")
+        CarrierCredentials.login(c,ch,phone,token)
+    }
+    data class Captcha(val bytes:ByteArray,val key:String)
+    suspend fun captcha():Captcha{
+        require(ch==Channel.YTO)
+        if(!warmed){
+            withContext(Dispatchers.IO){
+                http.newCall(Request.Builder().url("$base/").header("User-Agent",ua).build()).execute().use{
+                    if(!it.isSuccessful)throw ApiFailure("圆通官网暂不可用（HTTP "+it.code+"）")
+                }
+            }
+            warmed=true
+        }
+        val json=request("/ec/user/vcode",auth=false,get=true).json
+        val data=find(json,setOf("base64Img","img","image","captcha")).substringAfterLast(',')
+        val key=find(json,setOf("randValue","rand","key"))
+        val bytes=runCatching{Base64.decode(data,Base64.DEFAULT)}.getOrNull()
+        if(bytes==null||bytes.isEmpty()||key.isBlank())throw ApiFailure("圆通图形验证码格式异常")
+        return Captcha(bytes,key)
+    }
+    suspend fun sendSms(phone:String,code:String,key:String){
+        require(ch==Channel.YTO)
+        request("/ec/loginsendsms",query=mapOf("randValue" to key,"code" to code,"username" to phone),auth=false)
+    }
+    suspend fun smsLogin(phone:String,code:String){
+        require(ch==Channel.YTO)
+        val response=request("/ec/user/login",query=mapOf("username" to phone,"smsCode" to code),auth=false)
+        val token=first(find(response.json,setOf("token","jwtToken","jwt-token")),response.token)
+        if(token.isBlank())throw ApiFailure("圆通未返回登录凭据")
+        CarrierCredentials.login(c,ch,phone,token)
+    }
+    private data class Page(val items:List<JSONObject>,val pages:Int?,val total:Int?)
+    private fun page(json:Any):Page{
+        val root=json as? JSONObject?:throw ApiFailure(ch.label+"列表格式异常")
+        val containers=listOf(root,obj(root.opt("result")),obj(root.opt("data")),obj(obj(root.opt("data")).opt("data")))
+        for(container in containers)for(k in listOf("items","list","records","rows","data")){
+            val raw=container.opt(k)
+            val arr=when(raw){is JSONArray->raw;is String->runCatching{JSONArray(raw)}.getOrNull();else->null}?:continue
+            val items=array(arr)
+            if(items.size!=arr.length())throw ApiFailure(ch.label+"列表包含无法解析的数据")
+            return Page(items,container.str("totalPage","totalPages","pages").toIntOrNull()?:root.str("totalPage","totalPages","pages").toIntOrNull(),
+                container.str("totalCount","total","count").toIntOrNull()?:root.str("totalCount","total","count").toIntOrNull())
+        }
+        throw ApiFailure(ch.label+"未返回包裹列表")
+    }
+    private suspend fun fetch(path:String,sent:Boolean,body:(Int)->JSONObject):List<Parcel>{
+        val result=linkedMapOf<String,Parcel>();var rawCount=0
+        for(i in 1..20){
+            val page=page(request(path,body(i)).json);rawCount+=page.items.size
+            for(item in page.items){
+                val p=(if(ch==Channel.ZTO)CarrierParser.zto(item,sent) else CarrierParser.yto(item,sent))
+                    ?:throw ApiFailure(ch.label+"包裹数据无法解析")
+                result.putIfAbsent(p.id,p)
+            }
+            val more=page.pages?.let{i<it}?:page.total?.let{rawCount<it}?:(page.items.size>=50)
+            if(!more)return result.values.toList()
+            if(page.items.isEmpty())break
+        }
+        throw ApiFailure(ch.label+"分页不完整，请重试")
+    }
+    suspend fun parcels():List<Parcel>{
+        val current=CarrierCredentials.load(c,ch)?:throw CarrierSessionRequired(ch)
+        if(ch==Channel.YTO){
+            val receive=fetch("/ec/order/queryRecieveOrderListByDc",false){page->JSONObject().put("pageNo",page).put("limit",50).put("receiverPhone",current.phone)}
+            val sent=fetch("/ec/order/orderList",true){page->JSONObject().put("pageNo",page).put("limit",50).put("flag",0)}
+            return receive+sent
+        }
+        val now=ZonedDateTime.now(ZoneId.of("Asia/Shanghai"));val fmt=DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss",Locale.ROOT)
+        val result=linkedMapOf<String,Parcel>()
+        for(window in 0..2)for(sent in listOf(false,true)){
+            val items=fetch(if(sent)"/Order_GetList" else "/Order_GetReceiveList",sent){page->
+                JSONObject().put("startTime",now.minusDays((window+1)*60L).format(fmt)).put("endTime",now.minusDays(window*60L).format(fmt))
+                    .put("keyword","").put("pageIndex",page).put("pageSize",50).apply{
+                        if(!sent){put("statusList",JSONArray());put("contactLabelValues",JSONArray());put("loadMore",false)}
+                    }
+            }
+            items.forEach{result.putIfAbsent(it.id,it)}
+        }
+        return result.values.toList()
+    }
+    suspend fun trace(mailNo:String):Trace{
+        val nodes=if(ch==Channel.ZTO){
+            val detail=request("/getOrderBillDetailForPC",JSONObject().put("billCode",mailNo)).json as? JSONObject?:JSONObject()
+            val result=obj(detail.opt("result"));val info=obj(result.opt("orderDetailInfo"))
+            CarrierParser.ztoNodes(array(info.opt("traces")).ifEmpty{array(result.opt("traces"))})
+        }else{
+            val reply=request("/ec/order/gwWaybillInfoList",JSONArray().put(mailNo),auth=false).json
+            val containers=if(reply is JSONArray)array(reply) else {
+                val root=reply as? JSONObject?:JSONObject()
+                listOf(root,obj(root.opt("result")),obj(root.opt("data")))+array(root.opt("result"))+array(root.opt("data"))+
+                    runCatching{page(root).items}.getOrDefault(emptyList())
+            }
+            containers.asSequence().map{CarrierParser.ytoNodes(array(it.opt("waybillProcessInfo")))}.firstOrNull{it.isNotEmpty()}.orEmpty()
+        }
+        return Trace(if(ch==Channel.ZTO)"中通快递" else "圆通速递",nodes=nodes)
+    }
+}

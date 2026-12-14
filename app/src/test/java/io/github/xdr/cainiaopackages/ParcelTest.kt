@@ -27,4 +27,24 @@ class ParcelTest {
         val p=ParcelParser.parse(JSONObject("""{"mailNo":"TEST5","logisticsStatus":"SIGN","logisticsStatusDesc":"未签收","showPickupCode":false,"packageStation":{"authCode":"A123"}}"""))!!
         assertFalse(p.signed);assertEquals("",p.pickup)
     }
+    @Test fun ztoWapAndFriend(){
+        val p=CarrierParser.zto(JSONObject("""{"billCode":"TEST-ZTO","orderBillStatus":"SIGNED","isReceiver":false,"contactTag":"家人","senderName":"测试商家","orderChannel":{"code":"PDD"},"latestTrace":{"traceTypeCode":"SIGNED","traceTime":1796982994000,"traceDescText":"测试轨迹","traceAgentPointName":"测试驿站"}}"""),false)!!
+        assertTrue(p.signed);assertTrue(p.friend);assertEquals("拼多多",p.sourceName);assertEquals("测试商家",p.sender)
+        assertEquals("2026-12-11 17:56:34",p.signedAt);assertEquals(setOf(Channel.ZTO),p.channels)
+        assertEquals("测试轨迹",p.latest);assertEquals(setOf("收件"),FilterGroup.KIND.values(p))
+    }
+    @Test fun ytoAndMergeByDirection(){
+        val y=CarrierParser.yto(JSONObject("""{"waybillNo":"TEST-YTO","trackInfoDto":{"opCode":"745","opTime":"2026-12-13 12:14:37"}}"""),false)!!
+        val a=Parcel("TEST-YTO",title="测试商品",pickup="A123")
+        val s=y.copy(sent=true)
+        val merged=ParcelMerger.merge(listOf(a,y,s))
+        assertEquals(2,merged.size)
+        assertTrue(merged.first().signed);assertEquals("",merged.first().pickup)
+        assertEquals(setOf(Channel.TAOBAO,Channel.YTO),merged.first().channels)
+        assertTrue(merged.last().sent)
+    }
+    @Test fun carrierNegativeStatus(){
+        val p=CarrierParser.zto(JSONObject("""{"billCode":"TEST-NEG","orderBillStatus":"SIGNED","latestTrace":{"traceTypeDesc":"未签收"}}"""),false)!!
+        assertFalse(p.signed)
+    }
 }
