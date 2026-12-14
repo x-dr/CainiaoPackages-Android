@@ -1,17 +1,9 @@
 # Android 架构
 
-独立仓库，单 app 模块起步。UI: Compose Material 3 + ViewModel/StateFlow；未来 data: repository + OkHttp + Kotlin Serialization + Room；设置 DataStore；后台 WorkManager；桌面 Glance。P0 仅实现登录壳层，暂不引入尚未使用的依赖。
+单 app 模块 Kotlin + Compose Material 3；ParcelParser / FilterGroup 纯业务模块；OkHttp 只读 MTOP；CookieManager 共享官方 WebView 登录态，禁止跨域重定向、日志输出与 TLS 降级；Kotlin Serialization 原子 JSON 缓存通过账号哈希隔离；WorkManager 和原生 RemoteViews；Coil 商品图片（限可信 HTTPS 域）。不使用服务器或 Google Play Services。
 
-## 技术基线
+采用兼容性优先的 Kotlin 2.2.21、AGP 8.13.2、Gradle 8.13、SDK 36、JDK 17。applicationId 为 io.github.xdr.cainiaopackages。
 
-- Kotlin 2.2.21 + Compose 编译器同版本；AGP 8.13.2 / Gradle 8.13 / JDK 17 / SDK 36；选择兼容基线，不声称是最新。
-- applicationId 暂定 io.github.xdr.cainiaopackages；发布前锁定。版本 0.1.0 / versionCode 1。
-- 不复制 iOS 源码，独立实现业务规则；参考 iOS 的模型、解析和筛选测试。
+原子 JSON 与 Compose 本地状态为当前轻量实现，未引入 Room 或 ViewModel；后续可按规模拆分，不影响业务模型。
 
-## P0 门禁
-
-真实设备使用本人账号网页登录；检查 CookieManager 对目标 HTTPS 域的会话可见性。登录成功与接口成功分开。随后验证已授权的只读包裹列表、token 生命周期、分页和物流详情；禁止绕过服务端限制。未通过则停在 P0 并记录阻塞。
-
-## 隐私
-
-Cookie 存于系统 WebView；不导出、不记录。后续缓存分账号隔离，退出清除；不要将真实信息放进测试 fixtures。应用显示保留接口原值，不主动反解掩码。后台通知可配置，默认不暴露完整物流隐私。
+账号实际授权必须真机验证，禁止绕过验证码/风控，Cookie/真实包裹数据不进入仓库与日志。

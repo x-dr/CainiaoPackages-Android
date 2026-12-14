@@ -1,15 +1,17 @@
 # 我的包裹 · Android
 
-独立 Android 客户端；iOS 参考项目：[CainiaoPackages](https://github.com/x-dr/CainiaoPackages)。不修改 iOS 仓库，不需要独立后端。
+独立 Kotlin + Compose Material 3 客户端；iOS 参考项目：[CainiaoPackages](https://github.com/x-dr/CainiaoPackages)。无需独立后端或 Google Play Services。
 
-## 当前状态
+## 功能与状态
 
-P0 工程骨架（未完成构建和真机验证）。提供淘宝 WebView 登录页和候选 Cookie 检查，不显示 Cookie 内容。尚未接入菜鸟接口、包裹列表、后台通知或小组件。候选 Cookie 存在不代表接口授权成功。
+- 淘宝 WebView 登录、Cookie 登录态检查、只读 MTOP 列表分页与轨迹。
+- 商品和淘宝天猫店铺展示、取件码、收件人、搜索、分组、多条件筛选、长按复制、手动查件与归档。
+- 原子 JSON 本地缓存（按账号隔离）；默认关闭后台通知；WorkManager 周期刷新、到站通知及 Android 原生桌面小组件。
+- 京东独立登录、身份码不移植；物流签收不等于电商确认收货。
+- 首轮 P0 骨架 CI 已通过（9637fb6），本次 V1 源码仍需新 CI、真实设备授权登录及接口验收。未标记为正式发布。
 
 ## 构建
 
-JDK 17、Gradle 8.13、Android SDK 36。最低 Android 8.0 (API 26)。初始源码未附带未经验证的 Gradle Wrapper JAR；安装 Gradle 后执行 `gradle wrapper --gradle-version 8.13`，再使用 `./gradlew :app:assembleDebug`（Windows: `./gradlew.bat :app:assembleDebug`）。也可用 Android Studio 导入并选择本地 Gradle 8.13。
+JDK 17、Gradle 8.13、Android SDK 36，最低 Android 8.0。可用 Android Studio 导入并选择本地 Gradle 8.13；初始未提交未经验证的 Wrapper JAR，可执行 `gradle wrapper --gradle-version 8.13`。构建命令：`gradle :app:assembleDebug`。GitHub Actions 上传 Debug APK（不作长期签名发布）。
 
-GitHub Actions 使用固定 Gradle 版本构建测试 APK；P0 不自动发布 Releases，待正式签名及真机验收后启用。Debug 签名不可用于长期版本覆盖更新。
-
-文档：[任务](docs/TASKS.md) · [架构](docs/ARCHITECTURE.md) · [验收](docs/TESTING.md)
+[任务](docs/TASKS.md) · [架构](docs/ARCHITECTURE.md) · [验收](docs/TESTING.md)
