@@ -115,7 +115,7 @@ private fun ParcelApp(){
         }
     }
     LaunchedEffect(Unit){snapshot=ParcelRepository.cached(c);ParcelWidget.updateAll(c);if(loggedIn) refresh()}
-    BackHandler(login||carrierLogin!=null||queryOpen||selected!=null||account){when{login->login=false;carrierLogin!=null->carrierLogin=null;queryOpen->queryOpen=false;selected!=null->selected=null;else->account=false}}
+    BackHandler(login||carrierLogin!=null||queryOpen||selected!=null||account){when{login->{login=false;accounts=ParcelRepository.accounts(c);snapshot=ParcelRepository.cached(c);ParcelWidget.updateAll(c)};carrierLogin!=null->carrierLogin=null;queryOpen->queryOpen=false;selected!=null->selected=null;else->account=false}}
     carrierLogin?.let{ch->
         CarrierLoginScreen(ch,onCancel={carrierLogin=null},onDone={
             carrierLogin=null;accounts=ParcelRepository.accounts(c);snapshot=ParcelRepository.cached(c)
@@ -123,7 +123,7 @@ private fun ParcelApp(){
         });return
     }
     if(login){
-        LoginScreen(onCancel={login=false},onDone={
+        LoginScreen(onCancel={login=false;accounts=ParcelRepository.accounts(c);snapshot=ParcelRepository.cached(c);ParcelWidget.updateAll(c)},onDone={
             CookieManager.getInstance().flush()
             accounts=ParcelRepository.accounts(c)
             snapshot=ParcelRepository.cached(c)

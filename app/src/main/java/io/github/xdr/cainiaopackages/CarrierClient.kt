@@ -32,7 +32,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-data class CarrierCredential(val id:String,val phone:String,val token:String)
+data class CarrierCredential(val id:String,val phone:String,val token:String,val cookies:List<String> = emptyList())
 object CarrierCredentials {
     private fun file(c:Context,ch:Channel)=AtomicFile(File(c.noBackupFilesDir,"credential-"+ch.name))
     private fun alias(ch:Channel)="parcel-credential-"+ch.name
@@ -51,30 +51,42 @@ object CarrierCredentials {
             val cipher=Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE,key(ch),GCMParameterSpec(128,Base64.decode(raw.getString("iv"),Base64.NO_WRAP)))
             val data=JSONObject(cipher.doFinal(Base64.decode(raw.getString("data"),Base64.NO_WRAP)).decodeToString())
-            CarrierCredential(data.getString("id"),data.getString("phone"),data.getString("token"))
+            CarrierCredential(data.getString("id"),data.getString("phone"),data.getString("token"),
+                data.optJSONArray("cookies")?.let{arr->(0 until arr.length()).mapNotNull{arr.optString(it).takeIf(String::isNotBlank)}}.orEmpty())
         }.getOrNull()
     }
     @Synchronized private fun save(c:Context,ch:Channel,value:CarrierCredential){
         val cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.ENCRYPT_MODE,key(ch))
-        val data=JSONObject().put("id",value.id).put("phone",value.phone).put("token",value.token)
+        val data=JSONObject().put("id",value.id).put("phone",value.phone).put("token",value.token).put("cookies",JSONArray(value.cookies))
         val raw=JSONObject().put("iv",Base64.encodeToString(cipher.iv,Base64.NO_WRAP))
             .put("data",Base64.encodeToString(cipher.doFinal(data.toString().encodeToByteArray()),Base64.NO_WRAP))
         val f=file(c,ch);val out=f.startWrite()
         try{out.write(raw.toString().encodeToByteArray());f.finishWrite(out)}catch(t:Throwable){f.failWrite(out);throw t}
     }
-    @Synchronized fun login(c:Context,ch:Channel,phone:String,token:String){
+    @Synchronized fun login(c:Context,ch:Channel,phone:String,token:String,cookies:List<String> = emptyList()){
         require(ch!=Channel.TAOBAO&&phone.length==11&&token.isNotBlank())
-        save(c,ch,CarrierCredential(UUID.randomUUID().toString(),phone,token))
+        save(c,ch,CarrierCredential(UUID.randomUUID().toString(),phone,token,cookies))
     }
-    @Synchronized fun rotate(c:Context,ch:Channel,old:CarrierCredential,token:String){
+    @Synchronized fun updateSession(c:Context,ch:Channel,old:CarrierCredential,token:String,cookies:List<String>){
         val current=load(c,ch)
-        if(current?.id==old.id&&current.token==old.token&&token.isNotBlank())save(c,ch,current.copy(token=token))
+        if(current?.id==old.id&&current.token==old.token&&current.cookies==old.cookies){
+            val next=current.copy(token=token.ifBlank{current.token},cookies=cookies)
+            if(next!=current)save(c,ch,next)
+        }
     }
     @Synchronized fun clear(c:Context,ch:Channel){file(c,ch).delete()}
 }
 
 private class SessionCookies:CookieJar {
     private val cookies=mutableListOf<Cookie>()
+    @Synchronized fun restore(url:HttpUrl,stored:List<String>){
+        cookies.clear()
+        stored.mapNotNull{Cookie.parse(url,it)}.filter{it.expiresAt>System.currentTimeMillis()}.forEach{cookies.add(it)}
+    }
+    @Synchronized fun snapshot():List<String>{
+        cookies.removeAll{it.expiresAt<=System.currentTimeMillis()}
+        return cookies.map{it.toString()}
+    }
     @Synchronized override fun saveFromResponse(url:HttpUrl,cookies:List<Cookie>){
         for(cookie in cookies){
             this.cookies.removeAll{it.name==cookie.name&&it.domain==cookie.domain&&it.path==cookie.path}
@@ -90,13 +102,20 @@ class CarrierSessionRequired(val channel:Channel):Exception(channel.label+"登�
 class CarrierClient(private val c:Context,private val ch:Channel){
     private val base=when(ch){Channel.ZTO->"https://hdgateway.zto.com";Channel.YTO->"https://www.yto.net.cn";else->error("Unsupported channel")}
     private val ua="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+    private val jar=SessionCookies()
+    private var activeAccount:String?=null
     private val http=OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
-        .cookieJar(SessionCookies()).connectTimeout(15,TimeUnit.SECONDS).readTimeout(20,TimeUnit.SECONDS).callTimeout(25,TimeUnit.SECONDS).build()
+        .cookieJar(jar).connectTimeout(15,TimeUnit.SECONDS).readTimeout(20,TimeUnit.SECONDS).callTimeout(25,TimeUnit.SECONDS).build()
     private val media="application/json".toMediaType()
     private var warmed=false
     private data class Reply(val json:Any,val token:String)
     private suspend fun request(path:String,body:Any?=null,query:Map<String,String> = emptyMap(),auth:Boolean=true,get:Boolean=false):Reply=withContext(Dispatchers.IO){
         val credential=if(auth)CarrierCredentials.load(c,ch)?:throw CarrierSessionRequired(ch) else null
+        if(credential!=null){
+            if(activeAccount!=null&&activeAccount!=credential.id)throw CarrierSessionRequired(ch)
+            if(activeAccount==null&&ch==Channel.YTO)jar.restore((base+"/").toHttpUrl(),credential.cookies)
+            activeAccount=credential.id
+        }
         val url=(base+path).toHttpUrl().newBuilder().apply{query.forEach{(k,v)->addQueryParameter(k,v)}}.build()
         val builder=Request.Builder().url(url).header("User-Agent",ua).header("Accept","application/json, text/plain, */*")
             .header("Referer",if(ch==Channel.ZTO)"https://www.zto.com/" else "$base/")
@@ -116,7 +135,8 @@ class CarrierClient(private val c:Context,private val ch:Channel){
                 throw ApiFailure("圆通接口拒绝请求，请检查验证码或账号状态")
             val token=r.header("jwt-token").orEmpty()
             coroutineContext.ensureActive()
-            if(credential!=null && token.isNotBlank()&&ch==Channel.YTO)CarrierCredentials.rotate(c,ch,credential,token)
+            if(credential!=null&&CarrierCredentials.load(c,ch)?.id!=credential.id)throw CarrierSessionRequired(ch)
+            if(credential!=null&&ch==Channel.YTO)CarrierCredentials.updateSession(c,ch,credential,token,jar.snapshot())
             Reply(parsed,token)
         }
     }
@@ -163,7 +183,7 @@ class CarrierClient(private val c:Context,private val ch:Channel){
         val response=request("/ec/user/login",query=mapOf("username" to phone,"smsCode" to code),auth=false)
         val token=first(find(response.json,setOf("token","jwtToken","jwt-token")),response.token)
         if(token.isBlank())throw ApiFailure("圆通未返回登录凭据")
-        CarrierCredentials.login(c,ch,phone,token)
+        CarrierCredentials.login(c,ch,phone,token,jar.snapshot())
     }
     private data class Page(val items:List<JSONObject>,val pages:Int?,val total:Int?)
     private fun page(json:Any):Page{
@@ -196,6 +216,8 @@ class CarrierClient(private val c:Context,private val ch:Channel){
     }
     suspend fun parcels():List<Parcel>{
         val current=CarrierCredentials.load(c,ch)?:throw CarrierSessionRequired(ch)
+        if(activeAccount==null&&ch==Channel.YTO)jar.restore((base+"/").toHttpUrl(),current.cookies)
+        activeAccount=current.id
         if(ch==Channel.YTO){
             val receive=fetch("/ec/order/queryRecieveOrderListByDc",false){page->JSONObject().put("pageNo",page).put("limit",50).put("receiverPhone",current.phone)}
             val sent=fetch("/ec/order/orderList",true){page->JSONObject().put("pageNo",page).put("limit",50).put("flag",0)}
