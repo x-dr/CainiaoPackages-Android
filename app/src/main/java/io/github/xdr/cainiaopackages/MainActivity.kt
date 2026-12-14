@@ -1,6 +1,8 @@
 package io.github.xdr.cainiaopackages
 
 import android.Manifest
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -66,11 +68,13 @@ private enum class Tab(val label:String){ALL("全部"),READY("待取"),TRANSIT("
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ParcelApp(){
-    val c=LocalContext.current.applicationContext
+    val activityContext=LocalContext.current
+    val c=activityContext.applicationContext
     val scope=rememberCoroutineScope()
     var snapshot by remember{mutableStateOf<Snapshot?>(null)}
     var login by remember{mutableStateOf(false)}
     var account by remember{mutableStateOf(false)}
+    var widgetDialog by remember{mutableStateOf(false)}
     var queryOpen by remember{mutableStateOf(false)}
     var selected by remember{mutableStateOf<Parcel?>(null)}
     var copyParcel by remember{mutableStateOf<Parcel?>(null)}
@@ -93,13 +97,14 @@ private fun ParcelApp(){
             finally{busy=false}
         }
     }
-    LaunchedEffect(Unit){snapshot=ParcelRepository.cached(c);if(loggedIn) refresh()}
+    LaunchedEffect(Unit){snapshot=ParcelRepository.cached(c);ParcelWidget.updateAll(c);if(loggedIn) refresh()}
     BackHandler(login||queryOpen||selected!=null){when{login->login=false;queryOpen->queryOpen=false;else->selected=null}}
     if(login){
         LoginScreen(onCancel={login=false},onDone={
             CookieManager.getInstance().flush()
             loggedIn=MtopClient.accountKey()!=null
             snapshot=ParcelRepository.cached(c)
+            ParcelWidget.updateAll(c)
             filters=emptyMap();tab=Tab.ALL;login=false
             if(loggedIn) refresh() else error="未检测到登录状态，请在官方网页完成登录"
         })
@@ -184,6 +189,7 @@ private fun ParcelApp(){
                 })
             }
             Text("系统调度约每 30 分钟，不能保证准时。",style=MaterialTheme.typography.bodySmall)
+            OutlinedButton(onClick={account=false;widgetDialog=true},modifier=Modifier.fillMaxWidth()){Text("添加桌面小组件")}
             if(loggedIn) OutlinedButton(onClick={
                 account=false;busy=true
                 scope.launch{
@@ -195,6 +201,7 @@ private fun ParcelApp(){
             },enabled=!busy){Text("退出并清理缓存")}
         }
     },confirmButton={TextButton(onClick={account=false}){Text("完成")}})
+    if(widgetDialog) WidgetSetupDialog(activityContext,onDismiss={widgetDialog=false})
     copyParcel?.let{p->AlertDialog(onDismissRequest={copyParcel=null},title={Text("复制包裹信息")},text={
         Column(Modifier.heightIn(max=400.dp).verticalScroll(rememberScrollState())){
             p.fields().forEach{(label,value)->TextButton(onClick={copy(c,value);copyParcel=null}){Text("复制"+label)}}
@@ -347,4 +354,29 @@ private fun ParcelApp(){
             loadUrl(LOGIN_URL)
         }},modifier=Modifier.fillMaxWidth().weight(1f),onRelease={it.stopLoading();it.destroy()})
     }
+}
+
+@Composable
+private fun WidgetSetupDialog(c:Context,onDismiss:()->Unit){
+    val manager=remember(c){AppWidgetManager.getInstance(c)}
+    val component=remember(c){ComponentName(c,ParcelWidget::class.java)}
+    val registered=runCatching{manager.installedProviders.any{it.provider==component}}.getOrDefault(false)
+    val count=runCatching{manager.getAppWidgetIds(component).size}.getOrDefault(0)
+    val pin=runCatching{manager.isRequestPinAppWidgetSupported}.getOrDefault(false)
+    var feedback by remember{mutableStateOf("")}
+    AlertDialog(onDismissRequest=onDismiss,title={Text("添加桌面小组件")},text={
+        Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
+            Text(if(registered) "系统已识别待取快递小组件" else "系统当前未报告此小组件，请尝试更新 App 或重启桌面。")
+            Text("已添加："+count+" 个")
+            Text("也可长按桌面空白处 → 小组件 → 我的包裹 / 待取快递。",style=MaterialTheme.typography.bodySmall)
+            if(!pin) Text("当前桌面不支持 App 内直接添加，请使用桌面小组件选择器。",style=MaterialTheme.typography.bodySmall)
+            if(feedback.isNotBlank()) Text(feedback,style=MaterialTheme.typography.bodySmall)
+        }
+    },confirmButton={
+        if(pin&&registered) Button(onClick={
+            val accepted=runCatching{manager.requestPinAppWidget(component,null,null)}.getOrDefault(false)
+            feedback=if(accepted) "请求已提交，请在系统弹窗确认添加。" else "无法直接添加，请通过桌面选择器操作。"
+        }){Text("添加到桌面")}
+        else TextButton(onClick=onDismiss){Text("知道了")}
+    },dismissButton={if(pin&&registered) TextButton(onClick=onDismiss){Text("关闭")}})
 }

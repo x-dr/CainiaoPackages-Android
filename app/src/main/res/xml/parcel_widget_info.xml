@@ -1,3 +1,11 @@
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
-    android:minWidth="140dp" android:minHeight="100dp" android:resizeMode="horizontal|vertical"
-    android:updatePeriodMillis="0" android:initialLayout="@layout/parcel_widget" android:widgetCategory="home_screen"/>
+    android:minWidth="110dp" android:minHeight="110dp"
+    android:minResizeWidth="110dp" android:minResizeHeight="110dp"
+    android:targetCellWidth="2" android:targetCellHeight="2"
+    android:resizeMode="horizontal|vertical"
+    android:updatePeriodMillis="0"
+    android:initialLayout="@layout/parcel_widget"
+    android:previewLayout="@layout/parcel_widget_preview"
+    android:previewImage="@drawable/ic_parcel_widget"
+    android:description="@string/parcel_widget_description"
+    android:widgetCategory="home_screen" />

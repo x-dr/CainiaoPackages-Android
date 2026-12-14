@@ -21,3 +21,7 @@ JDK 17、Gradle 8.13、Android SDK 36，最低 Android 8.0。可用 Android Stud
 在仓库 Actions secrets 配置长期保存的签名密钥：ANDROID_KEYSTORE_BASE64、ANDROID_KEYSTORE_PASSWORD、ANDROID_KEY_ALIAS、ANDROID_KEY_PASSWORD。不要把 JKS 或密码提交到仓库；密钥需要安全备份。
 
 通过实际设备 P0 验收后，在 Actions 手动运行 Android signed release 并勾选 acceptance_verified。CI 执行回归、Lint、Release 编译、APK 签名、校验及 Releases 发布。同版本禁止覆盖；发布前递增 versionCode/versionName。正式发布尚未执行。
+
+## 桌面小组件（0.1.1）
+
+打开 App → 账号 → 添加桌面小组件。支持直接固定的桌面会弹出系统确认框；其他桌面可长按桌面空白处，选择“小组件”，搜索“我的包裹”或“待取快递”。小组件默认约 2×2，可拉伸；没有待取件时仍可添加。已加入注册状态、已添加数量及桌面固定能力检查。部分 OEM 桌面行为仍需真机确认。

@@ -1,0 +1,7 @@
+<resources>
+    <string name="parcel_widget_description">显示待取包裹数量、快递公司与取件码。</string>
+    <string name="parcel_widget_title">待取快递</string>
+    <string name="parcel_widget_empty">点击查看包裹</string>
+    <string name="parcel_widget_preview_title">待取快递 · 2 件</string>
+    <string name="parcel_widget_preview_body">申通快递  3-2-105\n韵达快递  2-3-016</string>
+</resources>
