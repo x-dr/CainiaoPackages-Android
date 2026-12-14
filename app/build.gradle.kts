@@ -11,8 +11,8 @@ android {
         applicationId = "io.github.xdr.cainiaopackages"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.1.1"
+        versionCode = 3
+        versionName = "1.30"
     }
     buildFeatures { compose = true }
     compileOptions {

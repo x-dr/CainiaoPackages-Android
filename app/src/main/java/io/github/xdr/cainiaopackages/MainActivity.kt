@@ -19,7 +19,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -32,6 +35,11 @@ import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -51,7 +59,13 @@ class MainActivity:ComponentActivity(){
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            MaterialTheme(colorScheme=if(isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()){
+            MaterialTheme(colorScheme=if(isSystemInDarkTheme()) darkColorScheme(
+                primary=Color(0xFF9CC8FF), secondary=Color(0xFFAEC7E8)
+            ) else lightColorScheme(
+                primary=Color(0xFF1767C9), secondary=Color(0xFF44617F),
+                background=Color(0xFFF4F6F9), surface=Color(0xFFFCFCFF),
+                surfaceVariant=Color(0xFFE7EDF5)
+            )){
                 Surface(Modifier.fillMaxSize()){ParcelApp()}
             }
         }
@@ -63,7 +77,7 @@ private fun copy(c:Context,value:String){
     if(Build.VERSION.SDK_INT<33) Toast.makeText(c,"已复制",Toast.LENGTH_SHORT).show()
 }
 private fun message(e:Exception)=when(e){is SessionRequired->e.message.orEmpty();is ApiFailure->e.message.orEmpty();else->"网络或本地数据异常，请稍后重试"}
-private enum class Tab(val label:String){ALL("全部"),READY("待取"),TRANSIT("运输"),SIGNED("签收"),FRIEND("亲友"),MANUAL("手动")}
+private enum class Tab(val label:String){ALL("全部"),TAOBAO("淘宝"),READY("待取"),TRANSIT("运输"),SIGNED("签收"),FRIEND("亲友"),MANUAL("手动")}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -74,6 +88,7 @@ private fun ParcelApp(){
     var snapshot by remember{mutableStateOf<Snapshot?>(null)}
     var login by remember{mutableStateOf(false)}
     var account by remember{mutableStateOf(false)}
+    var confirmLogout by remember{mutableStateOf(false)}
     var widgetDialog by remember{mutableStateOf(false)}
     var queryOpen by remember{mutableStateOf(false)}
     var selected by remember{mutableStateOf<Parcel?>(null)}
@@ -98,7 +113,7 @@ private fun ParcelApp(){
         }
     }
     LaunchedEffect(Unit){snapshot=ParcelRepository.cached(c);ParcelWidget.updateAll(c);if(loggedIn) refresh()}
-    BackHandler(login||queryOpen||selected!=null){when{login->login=false;queryOpen->queryOpen=false;else->selected=null}}
+    BackHandler(login||queryOpen||selected!=null||account){when{login->login=false;queryOpen->queryOpen=false;selected!=null->selected=null;else->account=false}}
     if(login){
         LoginScreen(onCancel={login=false},onDone={
             CookieManager.getInstance().flush()
@@ -117,11 +132,44 @@ private fun ParcelApp(){
         return
     }
     selected?.let{p->DetailScreen(p,onBack={selected=null});return}
+    if(account){
+        AccountScreen(
+            loggedIn=loggedIn, busy=busy, background=background,
+            onBack={account=false},
+            onLogin={account=false;login=true},
+            onBackground={enabled->
+                background=enabled;ParcelNotifications.setEnabled(c,enabled)
+                if(enabled&&Build.VERSION.SDK_INT>=33) permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            },
+            onWidget={widgetDialog=true},
+            onLogout={confirmLogout=true}
+        )
+        if(widgetDialog) WidgetSetupDialog(activityContext,onDismiss={widgetDialog=false})
+        if(confirmLogout) AlertDialog(
+            onDismissRequest={confirmLogout=false},
+            title={Text("退出登录？")},
+            text={Text("将停止后台同步并清理此账号的本地包裹、归档及查询缓存。")},
+            dismissButton={TextButton(onClick={confirmLogout=false}){Text("取消")}},
+            confirmButton={TextButton(onClick={
+                confirmLogout=false;busy=true
+                scope.launch{
+                    try{
+                        ParcelNotifications.setEnabled(c,false);background=false
+                        ParcelRepository.logout(c);snapshot=null;filters=emptyMap();loggedIn=false;error=""
+                    } catch(e:CancellationException){throw e}
+                    catch(e:Exception){error=message(e)}
+                    finally{busy=false}
+                }
+            }){Text("退出登录",color=MaterialTheme.colorScheme.error)}}
+        )
+        if(error.isNotBlank()) AlertDialog(onDismissRequest={error=""},title={Text("提示")},text={Text(error)},confirmButton={TextButton(onClick={error=""}){Text("确定")}})
+        return
+    }
     val all=snapshot?.parcels.orEmpty().filter{!it.signed||it.mailNo !in snapshot?.archived.orEmpty()}
     val searched=all.filter{p->search.isBlank()||p.searchable.any{it.contains(search.trim(),true)}}
     val filtered=searched.filter(filters::matches)
     fun forTab(t:Tab):List<Parcel> = when(t){
-        Tab.ALL->filtered.sortedWith(compareBy<Parcel>{if(it.arrived) 0 else if(!it.signed) 1 else 2}.thenByDescending{it.updated})
+        Tab.ALL,Tab.TAOBAO->filtered.sortedWith(compareBy<Parcel>{if(it.arrived) 0 else if(!it.signed) 1 else 2}.thenByDescending{it.updated})
         Tab.READY->filtered.filter{it.arrived}.sortedByDescending{it.updated}
         Tab.TRANSIT->filtered.filter{!it.arrived&&!it.signed}.sortedByDescending{it.updated}
         Tab.SIGNED->filtered.filter{it.signed}.sortedByDescending{it.signedAt}
@@ -135,13 +183,32 @@ private fun ParcelApp(){
             TextButton(onClick={refresh()},enabled=!busy){Text("刷新")}
         })}
     ){padding->
-        Column(Modifier.fillMaxSize().padding(padding)){
+        Column(Modifier.fillMaxSize().padding(padding).background(MaterialTheme.colorScheme.background)){
             OutlinedTextField(search,{search=it},singleLine=true,label={Text("运单号 / 商品 / 店铺 / 收件人")},
                 modifier=Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=4.dp),trailingIcon={
                     TextButton(onClick={showFilters=true},enabled=tab!=Tab.MANUAL){Text("筛选"+if(filters.isEmpty()) "" else " · "+filters.values.sumOf{it.size})}
                 })
-            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal=16.dp,vertical=8.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                Tab.entries.forEach{t->FilterChip(selected=t==tab,onClick={tab=t},label={Text(t.label+" "+if(t==Tab.MANUAL) snapshot?.manual.orEmpty().size else forTab(t).size)})}
+            Surface(
+                modifier=Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=5.dp),
+                shape=RoundedCornerShape(16.dp),color=MaterialTheme.colorScheme.surfaceVariant
+            ){
+                Row(Modifier.padding(4.dp),horizontalArrangement=Arrangement.spacedBy(4.dp)){
+                    listOf(Tab.ALL,Tab.TAOBAO).forEach{t->
+                        Surface(
+                            onClick={tab=t},modifier=Modifier.weight(1f).semantics{selected=t==tab},
+                            shape=RoundedCornerShape(12.dp),
+                            color=if(t==tab) MaterialTheme.colorScheme.surface else Color.Transparent
+                        ){
+                            Column(Modifier.padding(vertical=8.dp),horizontalAlignment=Alignment.CenterHorizontally){
+                                Text(t.label,style=MaterialTheme.typography.titleSmall,color=if(t==tab) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(forTab(t).size.toString(),style=MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+            }
+            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal=16.dp,vertical=2.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                Tab.entries.filter{it!=Tab.ALL&&it!=Tab.TAOBAO}.forEach{t->FilterChip(selected=t==tab,onClick={tab=t},label={Text(t.label+" "+if(t==Tab.MANUAL) snapshot?.manual.orEmpty().size else forTab(t).size)})}
             }
             if(filters.isNotEmpty()&&tab!=Tab.MANUAL) Row(Modifier.fillMaxWidth().padding(horizontal=16.dp),verticalAlignment=Alignment.CenterVertically){
                 Text("已筛选 "+filtered.size+" 件",Modifier.weight(1f),style=MaterialTheme.typography.bodySmall)
@@ -161,7 +228,7 @@ private fun ParcelApp(){
                     }else{
                         val visible=forTab(tab)
                         if(visible.isEmpty()&&!busy) item{Text(if(loggedIn) "暂无匹配包裹，下拉刷新试试" else "登录后同步你的包裹",Modifier.padding(16.dp))}
-                        if(tab==Tab.ALL){
+                        if(tab==Tab.ALL||tab==Tab.TAOBAO){
                             val groups=listOf("待取件" to visible.filter{it.arrived},"运输中" to visible.filter{!it.signed&&!it.arrived},"已签收" to visible.filter{it.signed})
                             for((label,ps) in groups) if(ps.isNotEmpty()){
                                 item{Text(label+"（"+ps.size+"）",Modifier.padding(start=4.dp),fontWeight=FontWeight.SemiBold)}
@@ -176,32 +243,7 @@ private fun ParcelApp(){
             }
         }
     }
-    if(showFilters) FilterSheet(searched,filters,{showFilters=false},{filters=it;tab=Tab.ALL;showFilters=false})
-    if(account) AlertDialog(onDismissRequest={account=false},title={Text("账号与设置")},text={
-        Column(verticalArrangement=Arrangement.spacedBy(12.dp)){
-            Text(if(loggedIn) "检测到候选登录状态" else "未登录")
-            Button(onClick={account=false;login=true},enabled=!busy){Text("登录 / 切换账号")}
-            Row(verticalAlignment=Alignment.CenterVertically){
-                Text("后台刷新与到站通知",Modifier.weight(1f))
-                Switch(background,onCheckedChange={
-                    background=it;ParcelNotifications.setEnabled(c,it)
-                    if(it&&Build.VERSION.SDK_INT>=33) permission.launch(Manifest.permission.POST_NOTIFICATIONS)
-                })
-            }
-            Text("系统调度约每 30 分钟，不能保证准时。",style=MaterialTheme.typography.bodySmall)
-            OutlinedButton(onClick={account=false;widgetDialog=true},modifier=Modifier.fillMaxWidth()){Text("添加桌面小组件")}
-            if(loggedIn) OutlinedButton(onClick={
-                account=false;busy=true
-                scope.launch{
-                    try{ParcelNotifications.setEnabled(c,false);background=false;ParcelRepository.logout(c);snapshot=null;filters=emptyMap();loggedIn=false;error=""}
-                    catch(e:CancellationException){throw e}
-                    catch(e:Exception){error=message(e)}
-                    finally{busy=false}
-                }
-            },enabled=!busy){Text("退出并清理缓存")}
-        }
-    },confirmButton={TextButton(onClick={account=false}){Text("完成")}})
-    if(widgetDialog) WidgetSetupDialog(activityContext,onDismiss={widgetDialog=false})
+    if(showFilters) FilterSheet(searched,filters,{showFilters=false},{filters=it;if(tab!=Tab.TAOBAO) tab=Tab.ALL;showFilters=false})
     copyParcel?.let{p->AlertDialog(onDismissRequest={copyParcel=null},title={Text("复制包裹信息")},text={
         Column(Modifier.heightIn(max=400.dp).verticalScroll(rememberScrollState())){
             p.fields().forEach{(label,value)->TextButton(onClick={copy(c,value);copyParcel=null}){Text("复制"+label)}}
@@ -211,63 +253,254 @@ private fun ParcelApp(){
     },confirmButton={TextButton(onClick={copyParcel=null}){Text("关闭")}})}
 }
 
-@OptIn(ExperimentalFoundationApi::class)
-@Composable private fun ParcelCard(p:Parcel,onClick:()->Unit,onLong:()->Unit){
-    Card(Modifier.fillMaxWidth().combinedClickable(onClick=onClick,onLongClick=onLong)){
-        Column(Modifier.padding(14.dp),verticalArrangement=Arrangement.spacedBy(6.dp)){
-            Row(verticalAlignment=Alignment.CenterVertically){
-                Text(p.label,color=if(p.arrived) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,fontWeight=FontWeight.SemiBold,modifier=Modifier.weight(1f))
-                if(p.friend) Text("亲友件  ",style=MaterialTheme.typography.labelMedium)
-                Text(p.sourceName,color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.labelMedium)
+@Composable
+private fun Pill(text:String,color:Color=MaterialTheme.colorScheme.primary){
+    Surface(shape=RoundedCornerShape(50),color=color.copy(alpha=0.12f)){
+        Text(text,Modifier.padding(horizontal=8.dp,vertical=4.dp),style=MaterialTheme.typography.labelMedium,color=color)
+    }
+}
+
+@Composable
+private fun ParcelImage(p:Parcel,size:Int=54){
+    Box(
+        Modifier.size(size.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceVariant),
+        contentAlignment=Alignment.Center
+    ){
+        if(p.image.isNotBlank()) AsyncImage(p.image,contentDescription=null,modifier=Modifier.fillMaxSize(),contentScale=ContentScale.Fit)
+        else Text("包裹",style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun Meta(text:String){
+    if(text.isNotBlank()) Text(text,style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ParcelTags(p:Parcel){
+    FlowRow(horizontalArrangement=Arrangement.spacedBy(5.dp),verticalArrangement=Arrangement.spacedBy(4.dp)){
+        if(p.friend) Pill("亲友件",MaterialTheme.colorScheme.tertiary)
+        if(p.sourceName.isNotBlank()) Pill(if(p.sourceName=="末端非淘包裹") "非淘包裹" else p.sourceName)
+    }
+}
+
+@Composable
+private fun PickupCard(p:Parcel){
+    if(!p.signed && (p.pickup.isNotBlank()||p.codeHidden)){
+        Surface(Modifier.fillMaxWidth(),shape=RoundedCornerShape(12.dp),color=MaterialTheme.colorScheme.primaryContainer){
+            Row(Modifier.padding(12.dp),verticalAlignment=Alignment.CenterVertically){
+                Text("取件码",Modifier.weight(1f),style=MaterialTheme.typography.labelLarge,color=MaterialTheme.colorScheme.onPrimaryContainer)
+                Text(if(p.pickup.isNotBlank()) p.pickup else "见短信 / 菜鸟 App",
+                    fontWeight=FontWeight.Bold,
+                    style=if(p.pickup.isNotBlank()) MaterialTheme.typography.titleLarge else MaterialTheme.typography.bodyMedium,
+                    color=MaterialTheme.colorScheme.onPrimaryContainer)
             }
-            Row(horizontalArrangement=Arrangement.spacedBy(10.dp)){
-                if(p.image.isNotBlank()) AsyncImage(p.image,contentDescription=null,modifier=Modifier.size(54.dp))
-                Column(Modifier.weight(1f)){
-                    Text(p.title.ifBlank{p.company.ifBlank{"快递"}+"包裹"},fontWeight=FontWeight.Medium,maxLines=2,overflow=TextOverflow.Ellipsis)
-                    if(p.shop.isNotBlank()) Text("店铺 · "+p.shop,style=MaterialTheme.typography.bodySmall)
-                }
-            }
-            Text(p.company,style=MaterialTheme.typography.labelMedium)
-            Text(p.mailNo,fontFamily=FontFamily.Monospace)
-            if(p.recipient.isNotBlank()) Text(p.recipient,style=MaterialTheme.typography.bodySmall)
-            if(p.station.isNotBlank()) Text(p.station,style=MaterialTheme.typography.bodySmall)
-            if(p.route.isNotBlank()) Text(p.route,style=MaterialTheme.typography.bodySmall)
-            if(p.signedAt.isNotBlank()&&p.signed) Text("签收 · "+p.signedAt,style=MaterialTheme.typography.bodySmall)
-            else if(p.updated.isNotBlank()) Text("更新 · "+p.updated,style=MaterialTheme.typography.bodySmall)
-            if(!p.signed&&p.pickup.isNotBlank()) Text("取件码  "+p.pickup,color=MaterialTheme.colorScheme.primary,fontWeight=FontWeight.Bold,style=MaterialTheme.typography.titleLarge)
-            else if(!p.signed&&p.codeHidden) Text("取件码见短信 / 菜鸟 App")
-            if(p.latest.isNotBlank()&&!p.signed) Text(p.latest,maxLines=2,overflow=TextOverflow.Ellipsis,style=MaterialTheme.typography.bodySmall)
         }
     }
 }
-@OptIn(ExperimentalFoundationApi::class,ExperimentalMaterial3Api::class)
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable private fun ParcelCard(p:Parcel,onClick:()->Unit,onLong:()->Unit){
+    Card(Modifier.fillMaxWidth().combinedClickable(onClick=onClick,onLongClick=onLong),
+        shape=RoundedCornerShape(18.dp),colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surface)){
+        Column(Modifier.padding(14.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
+            Row(verticalAlignment=Alignment.CenterVertically){
+                Text(p.label,color=if(p.signed) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
+                    fontWeight=FontWeight.SemiBold,modifier=Modifier.weight(1f))
+                Text("›",style=MaterialTheme.typography.titleLarge,color=MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            ParcelTags(p)
+            Row(horizontalArrangement=Arrangement.spacedBy(10.dp)){
+                ParcelImage(p)
+                Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(4.dp)){
+                    Text(p.title.ifBlank{p.company.ifBlank{"快递"}+"包裹"},style=MaterialTheme.typography.titleSmall,
+                        fontWeight=FontWeight.SemiBold,maxLines=2,overflow=TextOverflow.Ellipsis)
+                    if(p.shop.isNotBlank()) Meta("店铺 · "+p.shop)
+                    Meta(listOf(p.company,p.mailNo).filter{it.isNotBlank()}.joinToString(" · "))
+                }
+            }
+            if(p.recipient.isNotBlank()) Meta("收件人 · "+p.recipient)
+            if(p.station.isNotBlank()) Meta("驿站 · "+p.station)
+            Meta(p.route)
+            if(p.signedAt.isNotBlank()&&p.signed) Meta("签收 · "+p.signedAt)
+            else if(p.updated.isNotBlank()) Meta("更新 · "+p.updated)
+            PickupCard(p)
+            if(p.latest.isNotBlank()&&!p.signed) Text(p.latest,maxLines=2,overflow=TextOverflow.Ellipsis,
+                style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable private fun TraceTimeline(nodes:List<TraceNode>,onCopy:(String)->Unit){
+    Card(Modifier.fillMaxWidth(),shape=RoundedCornerShape(18.dp),
+        colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surface)){
+        Column(Modifier.padding(14.dp)){
+            nodes.forEachIndexed{index,node->
+                key(index,node.time,node.text){
+                    var expanded by remember{mutableStateOf(false)}
+                    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min),horizontalArrangement=Arrangement.spacedBy(12.dp)){
+                        Box(Modifier.width(20.dp).fillMaxHeight(),contentAlignment=Alignment.TopCenter){
+                            if(index<nodes.lastIndex) Box(Modifier.padding(top=12.dp).width(2.dp).fillMaxHeight().background(MaterialTheme.colorScheme.outlineVariant))
+                            Box(Modifier.size(18.dp).background(MaterialTheme.colorScheme.surface,CircleShape),contentAlignment=Alignment.Center){
+                                Box(Modifier.size(if(index==0) 12.dp else 8.dp).background(if(index==0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,CircleShape))
+                            }
+                        }
+                        Column(Modifier.weight(1f).combinedClickable(onClick={expanded=!expanded},onLongClick={onCopy(node.time+"\n"+node.text)})
+                            .padding(bottom=if(index==nodes.lastIndex) 2.dp else 18.dp),verticalArrangement=Arrangement.spacedBy(5.dp)){
+                            if(index==0) Text("最新动态",style=MaterialTheme.typography.labelLarge,color=MaterialTheme.colorScheme.primary)
+                            Meta(node.time)
+                            Text(node.text,style=MaterialTheme.typography.bodyMedium,
+                                color=if(index==0) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines=if(expanded) Int.MAX_VALUE else if(index==0) 5 else 3,overflow=TextOverflow.Ellipsis)
+                            if(node.text.length>24||node.text.contains('\n')) TextButton(onClick={expanded=!expanded},contentPadding=PaddingValues(0.dp)){
+                                Text(if(expanded) "收起" else "展开全文",style=MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable private fun FieldCard(title:String,fields:List<Pair<String,String>>,onCopy:(String)->Unit){
+    if(fields.isEmpty()) return
+    Text(title,style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.SemiBold)
+    Card(Modifier.fillMaxWidth(),shape=RoundedCornerShape(18.dp),colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surface)){
+        Column(Modifier.padding(horizontal=14.dp)){
+            fields.forEachIndexed{index,(label,value)->
+                Column(Modifier.fillMaxWidth().combinedClickable(onClick={onCopy(value)},onLongClick={onCopy(value)})
+                    .padding(vertical=11.dp),verticalArrangement=Arrangement.spacedBy(3.dp)){
+                    Meta(label)
+                    Text(value,style=MaterialTheme.typography.bodyMedium)
+                }
+                if(index<fields.lastIndex) HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant.copy(alpha=.55f))
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun DetailScreen(p:Parcel,onBack:()->Unit){
     val c=LocalContext.current
     var trace by remember(p.mailNo){mutableStateOf<Trace?>(null)}
-    var error by remember{mutableStateOf("")}
-    var loading by remember{mutableStateOf(true)}
-    LaunchedEffect(p.mailNo){try{trace=MtopClient.trace(p.mailNo)}catch(e:CancellationException){throw e}catch(e:Exception){error=message(e)}finally{loading=false}}
-    Scaffold(topBar={TopAppBar(title={Text("包裹详情")},navigationIcon={TextButton(onClick=onBack){Text("返回")}})}){padding->
+    var error by remember(p.mailNo){mutableStateOf("")}
+    var loading by remember(p.mailNo){mutableStateOf(true)}
+    var retry by remember(p.mailNo){mutableIntStateOf(0)}
+    LaunchedEffect(p.mailNo,retry){
+        loading=true;error=""
+        try{trace=MtopClient.trace(p.mailNo)}
+        catch(e:CancellationException){throw e}
+        catch(e:Exception){error=message(e)}
+        finally{loading=false}
+    }
+    val deliveryFields=setOf("收件地址","驿站","驿站地址","驿站电话","快递员电话","驿站营业")
+    val headerFields=setOf("运单号","状态","商品","快递公司","取件码","线路")
+    Scaffold(containerColor=MaterialTheme.colorScheme.background,topBar={TopAppBar(title={Text("包裹详情")},navigationIcon={TextButton(onClick=onBack){Text("返回")}})}){padding->
         LazyColumn(Modifier.padding(padding).fillMaxSize(),contentPadding=PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
-            items(p.fields()){(key,value)->
-                Column(Modifier.fillMaxWidth().combinedClickable(onClick={},onLongClick={copy(c,value)})){
-                    Text(key,style=MaterialTheme.typography.labelMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(value,style=MaterialTheme.typography.bodyLarge)
-                    HorizontalDivider(Modifier.padding(top=10.dp))
+            item{
+                Card(Modifier.fillMaxWidth(),shape=RoundedCornerShape(20.dp),colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surface)){
+                    Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
+                        Pill(p.label)
+                        ParcelTags(p)
+                        Row(horizontalArrangement=Arrangement.spacedBy(12.dp)){
+                            ParcelImage(p,64)
+                            Column(Modifier.weight(1f)){
+                                Text(p.title.ifBlank{p.company.ifBlank{"快递"}+"包裹"},style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.SemiBold)
+                                Meta(p.company)
+                            }
+                        }
+                        Row(verticalAlignment=Alignment.CenterVertically){
+                            Text(p.mailNo,Modifier.weight(1f),fontFamily=FontFamily.Monospace,style=MaterialTheme.typography.bodyMedium)
+                            TextButton(onClick={copy(c,p.mailNo)}){Text("复制")}
+                        }
+                        Meta(p.route)
+                        if(p.signed) Meta(p.signedAt.takeIf{it.isNotBlank()}?.let{"签收 · "+it}.orEmpty())
+                        PickupCard(p)
+                    }
                 }
             }
-            item{Text("物流轨迹",style=MaterialTheme.typography.titleMedium)}
-            if(loading) item{CircularProgressIndicator()}
-            if(error.isNotBlank()) item{Text(error,color=MaterialTheme.colorScheme.error)}
-            if(!loading&&error.isBlank()&&trace?.nodes.orEmpty().isEmpty()) item{Text("暂无物流轨迹")}
-            items(trace?.nodes.orEmpty()){node->
-                Column(Modifier.fillMaxWidth().combinedClickable(onClick={},onLongClick={copy(c,node.time+"\n"+node.text)})){
-                    Text(node.time,style=MaterialTheme.typography.labelMedium);Text(node.text)
-                }
+            item{Text("物流轨迹",style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.SemiBold)}
+            if(loading) item{Row(Modifier.padding(8.dp),horizontalArrangement=Arrangement.spacedBy(10.dp),verticalAlignment=Alignment.CenterVertically){CircularProgressIndicator(Modifier.size(20.dp));Meta("正在获取物流轨迹…")}}
+            if(error.isNotBlank()) item{
+                Text(error,color=MaterialTheme.colorScheme.error)
+                TextButton(onClick={retry++}){Text("重新加载")}
             }
+            if(!loading&&error.isBlank()&&trace?.nodes.orEmpty().isEmpty()) item{Meta("暂无物流轨迹")}
+            if(trace?.nodes.orEmpty().isNotEmpty()) item{TraceTimeline(trace?.nodes.orEmpty()){copy(c,it)}}
+            item{FieldCard("包裹信息",p.fields().filter{it.first !in deliveryFields && it.first !in headerFields}){copy(c,it)}}
+            item{FieldCard("配送与联系",p.fields().filter{it.first in deliveryFields}){copy(c,it)}}
         }
     }
 }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable private fun AccountScreen(
+    loggedIn:Boolean,busy:Boolean,background:Boolean,onBack:()->Unit,onLogin:()->Unit,
+    onBackground:(Boolean)->Unit,onWidget:()->Unit,onLogout:()->Unit
+){
+    Scaffold(containerColor=MaterialTheme.colorScheme.background,topBar={TopAppBar(title={Text("账号管理")},navigationIcon={TextButton(onClick=onBack){Text("返回")}})}){padding->
+        Column(Modifier.padding(padding).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement=Arrangement.spacedBy(14.dp)){
+            Meta("连接快递平台，统一查看包裹。")
+            Card(Modifier.fillMaxWidth(),shape=RoundedCornerShape(18.dp),colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surface)){
+                Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
+                    Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)){
+                        PlatformMark("淘",Color(0xFFF08028))
+                        Column(Modifier.weight(1f)){
+                            Text("淘宝 / 菜鸟",style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.SemiBold)
+                            Meta("淘宝账号 · 菜鸟包裹")
+                        }
+                        Pill(if(loggedIn) "已保存" else "未登录")
+                    }
+                    HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant)
+                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                        Button(onClick=onLogin,enabled=!busy,modifier=Modifier.weight(1f)){Text(if(loggedIn) "重新登录" else "登录账号")}
+                        if(loggedIn) OutlinedButton(onClick=onLogout,enabled=!busy){Text("退出登录",color=MaterialTheme.colorScheme.error)}
+                    }
+                }
+            }
+            listOf(Triple("中通快递","中",Color(0xFF347BC5)),Triple("圆通速递","圆",Color(0xFF8661C5))).forEach{(name,mark,color)->
+                Card(Modifier.fillMaxWidth(),shape=RoundedCornerShape(18.dp),colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surface)){
+                    Row(Modifier.padding(16.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)){
+                        PlatformMark(mark,color)
+                        Column(Modifier.weight(1f)){
+                            Text(name,style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.SemiBold)
+                            Meta("Android 暂未接入此登录渠道")
+                        }
+                        Pill("未接入",MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+            Text("同步与小组件",style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.SemiBold)
+            Card(Modifier.fillMaxWidth(),shape=RoundedCornerShape(18.dp),colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surface)){
+                Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
+                    Row(verticalAlignment=Alignment.CenterVertically){
+                        Column(Modifier.weight(1f)){
+                            Text("后台刷新与到站通知",style=MaterialTheme.typography.titleSmall)
+                            Meta("系统调度约每 30 分钟，不能保证准时。")
+                        }
+                        Switch(checked=background,onCheckedChange=onBackground)
+                    }
+                    HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant)
+                    OutlinedButton(onClick=onWidget,modifier=Modifier.fillMaxWidth()){Text("添加桌面小组件")}
+                }
+            }
+            Text("隐私与安全",style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.SemiBold)
+            Meta("淘宝 Cookie 仅保存在本机 WebView。已保存登录凭据不代表会话有效；过期时请重新登录。")
+        }
+    }
+}
+
+@Composable private fun PlatformMark(mark:String,color:Color){
+    Box(Modifier.size(46.dp).background(color.copy(alpha=.14f),RoundedCornerShape(13.dp)),contentAlignment=Alignment.Center){
+        Text(mark,style=MaterialTheme.typography.titleLarge,fontWeight=FontWeight.Bold,color=color)
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class,ExperimentalFoundationApi::class)
 @Composable private fun QueryScreen(history:List<ManualParcel>,onBack:()->Unit,onQuery:suspend(String)->Trace,onRemove:(String)->Unit){
     val c=LocalContext.current;val scope=rememberCoroutineScope()
@@ -287,7 +520,10 @@ private fun ParcelApp(){
                 Button(onClick={run()},enabled=!busy,modifier=Modifier.fillMaxWidth()){Text(if(busy) "查询中…" else "查询")}
             }
             if(error.isNotBlank())item{Text(error,color=MaterialTheme.colorScheme.error)}
-            trace?.let{t->item{Text(t.company+" "+t.status);if(t.nodes.isEmpty()) Text("暂无轨迹")};items(t.nodes){node->Column(Modifier.combinedClickable(onClick={},onLongClick={copy(c,node.time+"\n"+node.text)})){Text(node.time);Text(node.text)}}}
+            trace?.let{t->
+                item{Text(t.company+" "+t.status,style=MaterialTheme.typography.titleMedium);if(t.nodes.isEmpty()) Meta("暂无轨迹")}
+                if(t.nodes.isNotEmpty()) item{TraceTimeline(t.nodes){copy(c,it)}}
+            }
             item{Text("查询历史",style=MaterialTheme.typography.titleMedium)}
             items(history,key={it.mailNo}){m->Row(verticalAlignment=Alignment.CenterVertically){
                 TextButton(onClick={no=m.mailNo;trace=m.trace;error=""},modifier=Modifier.weight(1f)){Text(m.mailNo)}
