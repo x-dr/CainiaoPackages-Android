@@ -195,7 +195,7 @@ private fun ParcelApp(){
                 Row(Modifier.padding(4.dp),horizontalArrangement=Arrangement.spacedBy(4.dp)){
                     listOf(Tab.ALL,Tab.TAOBAO).forEach{t->
                         Surface(
-                            onClick={tab=t},modifier=Modifier.weight(1f).semantics{selected=t==tab},
+                            onClick={tab=t},modifier=Modifier.weight(1f).semantics{this.selected=t==tab},
                             shape=RoundedCornerShape(12.dp),
                             color=if(t==tab) MaterialTheme.colorScheme.surface else Color.Transparent
                         ){
@@ -483,7 +483,7 @@ private fun PickupCard(p:Parcel){
                             Text("后台刷新与到站通知",style=MaterialTheme.typography.titleSmall)
                             Meta("系统调度约每 30 分钟，不能保证准时。")
                         }
-                        Switch(checked=background,onCheckedChange=onBackground)
+                        Switch(checked=background,onCheckedChange=onBackground,enabled=!busy)
                     }
                     HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant)
                     OutlinedButton(onClick=onWidget,modifier=Modifier.fillMaxWidth()){Text("添加桌面小组件")}
