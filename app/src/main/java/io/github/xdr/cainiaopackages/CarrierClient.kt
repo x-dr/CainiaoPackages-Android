@@ -44,16 +44,20 @@ object CarrierCredentials {
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setKeySize(256).build())
         }.generateKey()
     }
-    @Synchronized fun load(c:Context,ch:Channel):CarrierCredential? {
+    @Synchronized fun load(c:Context,ch:Channel):CarrierCredential? = runCatching { read(c,ch) }.getOrNull()
+    @Synchronized fun read(c:Context,ch:Channel):CarrierCredential? {
         if(ch==Channel.TAOBAO)return null
-        return runCatching{
+        return try{
             val raw=JSONObject(file(c,ch).readFully().decodeToString())
             val cipher=Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE,key(ch),GCMParameterSpec(128,Base64.decode(raw.getString("iv"),Base64.NO_WRAP)))
             val data=JSONObject(cipher.doFinal(Base64.decode(raw.getString("data"),Base64.NO_WRAP)).decodeToString())
             CarrierCredential(data.getString("id"),data.getString("phone"),data.getString("token"),
                 data.optJSONArray("cookies")?.let{arr->(0 until arr.length()).mapNotNull{arr.optString(it).takeIf(String::isNotBlank)}}.orEmpty())
-        }.getOrNull()
+        }catch(e:java.io.FileNotFoundException){
+            if(file(c,ch).baseFile.exists())throw ApiFailure("无法读取本地登录凭据")
+            null
+        }catch(e:Exception){throw ApiFailure("无法解密本地登录凭据，请重新登录")}
     }
     @Synchronized private fun save(c:Context,ch:Channel,value:CarrierCredential){
         val cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.ENCRYPT_MODE,key(ch))
@@ -65,8 +69,7 @@ object CarrierCredentials {
     }
     @Synchronized fun login(c:Context,ch:Channel,phone:String,token:String,cookies:List<String> = emptyList()){
         require(ch!=Channel.TAOBAO&&phone.length==11&&token.isNotBlank())
-        val previous=load(c,ch)
-        save(c,ch,CarrierCredential(previous?.takeIf{it.phone==phone}?.id?:UUID.randomUUID().toString(),phone,token,cookies))
+        save(c,ch,CarrierCredential(UUID.randomUUID().toString(),phone,token,cookies))
         SessionLedger.reset(c,ch)
     }
     @Synchronized fun updateSession(c:Context,ch:Channel,old:CarrierCredential,token:String,cookies:List<String>){
@@ -116,7 +119,7 @@ class CarrierClient(private val c:Context,private val ch:Channel){
     private var warmed=false
     private data class Reply(val json:Any,val token:String)
     private suspend fun request(path:String,body:Any?=null,query:Map<String,String> = emptyMap(),auth:Boolean=true,get:Boolean=false):Reply=withContext(Dispatchers.IO){
-        val credential=if(auth)CarrierCredentials.load(c,ch)?:throw CarrierSessionRequired(ch) else null
+        val credential=if(auth)CarrierCredentials.read(c,ch)?:throw CarrierSessionRequired(ch) else null
         if(credential!=null){
             if(SessionLedger.state(c,ch,credential.id)==AccountState.EXPIRED)throw CarrierSessionRequired(ch)
             if(activeAccount!=null&&activeAccount!=credential.id)throw CarrierSessionRequired(ch)
@@ -129,7 +132,7 @@ class CarrierClient(private val c:Context,private val ch:Channel){
         if(ch==Channel.YTO)builder.header("source","PC")
         if(credential!=null)builder.header(if(ch==Channel.ZTO)"x-token" else "jwt-token",credential.token)
         if(get)builder.get() else builder.post((body?.toString()?: "").toRequestBody(if(body!=null)media else null))
-        http.newCall(builder.build()).execute().use{r->
+        http.newCall(builder.build()).awaitResponse().use{r->
             if(credential!=null&&CarrierCredentials.load(c,ch)?.id!=credential.id)throw CarrierSessionRequired(ch)
             if(AccountPolicy.expired(ch,r.code,"",auth)){
                 credential?.let{SessionLedger.record(c,ch,it.id,AccountState.EXPIRED)}
@@ -175,7 +178,7 @@ class CarrierClient(private val c:Context,private val ch:Channel){
         require(ch==Channel.YTO)
         if(!warmed){
             withContext(Dispatchers.IO){
-                http.newCall(Request.Builder().url("$base/").header("User-Agent",ua).build()).execute().use{
+                http.newCall(Request.Builder().url("$base/").header("User-Agent",ua).build()).awaitResponse().use{
                     if(!it.isSuccessful)throw ApiFailure("圆通官网暂不可用（HTTP "+it.code+"）")
                 }
             }
@@ -230,7 +233,7 @@ class CarrierClient(private val c:Context,private val ch:Channel){
         throw ApiFailure(ch.label+"分页不完整，请重试")
     }
     suspend fun parcels(days:Int=180):List<Parcel>{
-        val current=CarrierCredentials.load(c,ch)?:throw CarrierSessionRequired(ch)
+        val current=CarrierCredentials.read(c,ch)?:throw CarrierSessionRequired(ch)
         if(activeAccount==null&&ch==Channel.YTO)jar.restore((base+"/").toHttpUrl(),current.cookies)
         activeAccount=current.id
         if(ch==Channel.YTO){

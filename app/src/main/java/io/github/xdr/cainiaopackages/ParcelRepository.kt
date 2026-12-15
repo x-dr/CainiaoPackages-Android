@@ -96,7 +96,7 @@ object ParcelRepository {
                     }else{
                         val expired=result.error is CarrierSessionRequired||result.error is SessionRequired
                         SessionLedger.record(c,ch,id,if(expired)AccountState.EXPIRED else AccountState.FAILED)
-                        if(!expired)warnings.add(ch.label+"："+(result.error?.message?:"同步失败"))
+                        if(!expired)warnings.add(ch.label+"："+(if(result.error is ApiFailure)result.error.message.orEmpty() else "同步失败，请检查网络后重试"))
                     }
                     aggregate(c,accounts(c))?.let{onProgress(it.copy(warnings=warnings.toList()))}
                 }

@@ -35,7 +35,8 @@ object MtopClient {
             repeat(3) {
                 val header=cookies(endpoint)
                 val identity=accountKey()?:throw SessionRequired()
-                if(cookie(header,"unb").isBlank()||SessionLedger.state(c,Channel.TAOBAO,identity)==AccountState.EXPIRED)throw SessionRequired()
+                val user=cookie(header,"unb")
+                if(user.isBlank()||digest("SHA-256",user)!=identity||SessionLedger.state(c,Channel.TAOBAO,identity)==AccountState.EXPIRED)throw SessionRequired()
                 val token=cookie(header,"_m_h5_tk").substringBefore('_')
                 val timestamp=System.currentTimeMillis().toString()
                 val sign=digest("MD5","$token&$timestamp&$appKey&$payload")
@@ -46,7 +47,7 @@ object MtopClient {
                     .addQueryParameter("type","originaljson").addQueryParameter("dataType","json")
                     .addQueryParameter("data",payload).build()
                 val req=Request.Builder().url(url).header("Referer","https://h5.m.taobao.com/").header("Cookie",header).build()
-                http.newCall(req).execute().use { response ->
+                http.newCall(req).awaitResponse().use { response ->
                     coroutineContext.ensureActive()
                     if(accountKey()!=identity)throw SessionRequired()
                     if(response.code==401){
