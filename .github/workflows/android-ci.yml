@@ -33,8 +33,10 @@ jobs:
           command -v sdkmanager
           sdkmanager --version
           test -f "$ANDROID_HOME/platforms/android-36/android.jar"
-      - name: Check and build
-        run: gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+      - name: Regression tests and lint
+        run: gradle --no-daemon :app:testDebugUnitTest :app:lintDebug
+      - name: Build debug APK
+        run: gradle --no-daemon :app:assembleDebug
       - uses: actions/upload-artifact@v7
         with:
           name: CainiaoPackages-Android-P0-debug

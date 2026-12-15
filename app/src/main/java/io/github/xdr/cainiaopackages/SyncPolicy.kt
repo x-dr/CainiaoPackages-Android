@@ -1,0 +1,39 @@
+package io.github.xdr.cainiaopackages
+
+import android.content.Context
+import java.util.Locale
+
+enum class AccountState(val label:String){SAVED("待验证"),VERIFIED("同步成功"),EXPIRED("登录过期"),FAILED("同步失败"),NOT_LOGGED_IN("未登录")}
+object AccountPolicy {
+    fun state(identity:String?,storedIdentity:String?,storedState:AccountState?):AccountState =
+        if(identity==null)AccountState.NOT_LOGGED_IN else if(identity==storedIdentity&&storedState!=null)storedState else AccountState.SAVED
+    fun expired(channel:Channel,http:Int,code:String,authenticated:Boolean):Boolean =
+        authenticated&&(http==401||when(channel){Channel.ZTO->code.uppercase(Locale.ROOT) in setOf("S208","S209");Channel.YTO->code=="10001";Channel.TAOBAO->code.contains("SESSION_EXPIRED")||code.contains("NO_LOGIN")})
+    fun window(previous:List<Parcel>?,fullAt:Long,now:Long,force:Boolean):Int =
+        if(!force&&previous!=null&&fullAt>0&&now-fullAt in 0L until 86400000L&&previous.all{it.signed})30 else 180
+    fun merge(previous:List<Parcel>,fresh:List<Parcel>,full:Boolean):List<Parcel> =
+        if(full)fresh else fresh+previous.filter{p->fresh.none{it.id==p.id}}
+    fun normalized(value:String)=value.trim().uppercase(Locale.ROOT)
+    fun numbers(values:List<String>)=values.map{it.trim()}.filter{it.isNotEmpty()&&!it.contains('\n')&&!it.contains('\r')}.distinctBy(::normalized)
+    fun codes(values:List<String>,parcels:List<Parcel>):List<String> {
+        val ready=parcels.filter{it.arrived&&!it.sent&&it.pickup.isNotBlank()}.associateBy{normalized(it.mailNo)}
+        return numbers(values).mapNotNull{ready[normalized(it)]?.pickup}
+    }
+    fun archived(values:List<String>,parcels:List<Parcel>):Set<String> {
+        val keys=numbers(values).map(::normalized).toSet()
+        return parcels.filter{it.signed&&normalized(it.mailNo) in keys}.map{it.id}.toSet()
+    }
+}
+object SessionLedger {
+    private fun prefs(c:Context)=c.getSharedPreferences("account-checks-v2",Context.MODE_PRIVATE)
+    @Synchronized fun state(c:Context,ch:Channel,id:String?):AccountState {
+        val p=prefs(c)
+        return AccountPolicy.state(id,p.getString(ch.name+".id",null),p.getString(ch.name+".state",null)?.let{runCatching{AccountState.valueOf(it)}.getOrNull()})
+    }
+    @Synchronized fun record(c:Context,ch:Channel,id:String,state:AccountState) {
+        check(prefs(c).edit().putString(ch.name+".id",id).putString(ch.name+".state",state.name).commit()){"无法保存账号状态"}
+    }
+    @Synchronized fun reset(c:Context,ch:Channel) {
+        check(prefs(c).edit().remove(ch.name+".id").remove(ch.name+".state").commit()){"无法清除账号状态"}
+    }
+}

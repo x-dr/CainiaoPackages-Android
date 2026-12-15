@@ -44,16 +44,20 @@ object CarrierCredentials {
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setKeySize(256).build())
         }.generateKey()
     }
-    @Synchronized fun load(c:Context,ch:Channel):CarrierCredential? {
+    @Synchronized fun load(c:Context,ch:Channel):CarrierCredential? = runCatching { read(c,ch) }.getOrNull()
+    @Synchronized fun read(c:Context,ch:Channel):CarrierCredential? {
         if(ch==Channel.TAOBAO)return null
-        return runCatching{
+        return try{
             val raw=JSONObject(file(c,ch).readFully().decodeToString())
             val cipher=Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE,key(ch),GCMParameterSpec(128,Base64.decode(raw.getString("iv"),Base64.NO_WRAP)))
             val data=JSONObject(cipher.doFinal(Base64.decode(raw.getString("data"),Base64.NO_WRAP)).decodeToString())
             CarrierCredential(data.getString("id"),data.getString("phone"),data.getString("token"),
                 data.optJSONArray("cookies")?.let{arr->(0 until arr.length()).mapNotNull{arr.optString(it).takeIf(String::isNotBlank)}}.orEmpty())
-        }.getOrNull()
+        }catch(e:java.io.FileNotFoundException){
+            if(file(c,ch).baseFile.exists())throw ApiFailure("无法读取本地登录凭据")
+            null
+        }catch(e:Exception){throw ApiFailure("无法解密本地登录凭据，请重新登录")}
     }
     @Synchronized private fun save(c:Context,ch:Channel,value:CarrierCredential){
         val cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.ENCRYPT_MODE,key(ch))
@@ -66,6 +70,7 @@ object CarrierCredentials {
     @Synchronized fun login(c:Context,ch:Channel,phone:String,token:String,cookies:List<String> = emptyList()){
         require(ch!=Channel.TAOBAO&&phone.length==11&&token.isNotBlank())
         save(c,ch,CarrierCredential(UUID.randomUUID().toString(),phone,token,cookies))
+        SessionLedger.reset(c,ch)
     }
     @Synchronized fun updateSession(c:Context,ch:Channel,old:CarrierCredential,token:String,cookies:List<String>){
         val current=load(c,ch)
@@ -74,7 +79,11 @@ object CarrierCredentials {
             if(next!=current)save(c,ch,next)
         }
     }
-    @Synchronized fun clear(c:Context,ch:Channel){file(c,ch).delete()}
+    @Synchronized fun clear(c:Context,ch:Channel){
+        file(c,ch).delete()
+        if(file(c,ch).baseFile.exists())throw ApiFailure("无法删除本地登录凭据")
+        SessionLedger.reset(c,ch)
+    }
 }
 
 private class SessionCookies:CookieJar {
@@ -110,8 +119,9 @@ class CarrierClient(private val c:Context,private val ch:Channel){
     private var warmed=false
     private data class Reply(val json:Any,val token:String)
     private suspend fun request(path:String,body:Any?=null,query:Map<String,String> = emptyMap(),auth:Boolean=true,get:Boolean=false):Reply=withContext(Dispatchers.IO){
-        val credential=if(auth)CarrierCredentials.load(c,ch)?:throw CarrierSessionRequired(ch) else null
+        val credential=if(auth)CarrierCredentials.read(c,ch)?:throw CarrierSessionRequired(ch) else null
         if(credential!=null){
+            if(SessionLedger.state(c,ch,credential.id)==AccountState.EXPIRED)throw CarrierSessionRequired(ch)
             if(activeAccount!=null&&activeAccount!=credential.id)throw CarrierSessionRequired(ch)
             if(activeAccount==null&&ch==Channel.YTO)jar.restore((base+"/").toHttpUrl(),credential.cookies)
             activeAccount=credential.id
@@ -122,14 +132,24 @@ class CarrierClient(private val c:Context,private val ch:Channel){
         if(ch==Channel.YTO)builder.header("source","PC")
         if(credential!=null)builder.header(if(ch==Channel.ZTO)"x-token" else "jwt-token",credential.token)
         if(get)builder.get() else builder.post((body?.toString()?: "").toRequestBody(if(body!=null)media else null))
-        http.newCall(builder.build()).execute().use{r->
-            if(r.code==401)throw CarrierSessionRequired(ch)
-            if(!r.isSuccessful)throw ApiFailure(ch.label+"请求失败（HTTP "+r.code+"）")
-            val parsed=try{JSONTokener(r.body?.string().orEmpty()).nextValue()}catch(_:Exception){throw ApiFailure(ch.label+"接口返回格式异常")}
+        http.newCall(builder.build()).awaitResponse().use{r->
+            if(credential!=null&&CarrierCredentials.load(c,ch)?.id!=credential.id)throw CarrierSessionRequired(ch)
+            if(AccountPolicy.expired(ch,r.code,"",auth)){
+                credential?.let{SessionLedger.record(c,ch,it.id,AccountState.EXPIRED)}
+                throw CarrierSessionRequired(ch)
+            }
+            val parsed=try{JSONTokener(r.body?.string().orEmpty()).nextValue()}catch(_:Exception){
+                if(!r.isSuccessful)throw ApiFailure(ch.label+"请求失败（HTTP "+r.code+"）")
+                throw ApiFailure(ch.label+"接口返回格式异常")
+            }
             if(parsed !is JSONObject && parsed !is JSONArray)throw ApiFailure(ch.label+"接口返回格式异常")
             val dict=parsed as? JSONObject
             val code=dict?.str("statusCode","code").orEmpty()
-            if((ch==Channel.ZTO&&code=="S208")||(ch==Channel.YTO&&code=="10001"))throw CarrierSessionRequired(ch)
+            if(AccountPolicy.expired(ch,r.code,code,auth)){
+                credential?.let{SessionLedger.record(c,ch,it.id,AccountState.EXPIRED)}
+                throw CarrierSessionRequired(ch)
+            }
+            if(!r.isSuccessful)throw ApiFailure(ch.label+"请求失败（HTTP "+r.code+"）")
             if(ch==Channel.ZTO&&dict?.opt("status")!=true)throw ApiFailure("中通接口拒绝请求，请检查账号或官方验证")
             if(ch==Channel.YTO&&(code !in setOf("","0","200","success","SUCCESS")||dict?.opt("success")==false||dict?.opt("status")==false))
                 throw ApiFailure("圆通接口拒绝请求，请检查验证码或账号状态")
@@ -161,7 +181,7 @@ class CarrierClient(private val c:Context,private val ch:Channel){
         require(ch==Channel.YTO)
         if(!warmed){
             withContext(Dispatchers.IO){
-                http.newCall(Request.Builder().url("$base/").header("User-Agent",ua).build()).execute().use{
+                http.newCall(Request.Builder().url("$base/").header("User-Agent",ua).build()).awaitResponse().use{
                     if(!it.isSuccessful)throw ApiFailure("圆通官网暂不可用（HTTP "+it.code+"）")
                 }
             }
@@ -203,6 +223,7 @@ class CarrierClient(private val c:Context,private val ch:Channel){
         val result=linkedMapOf<String,Parcel>();var rawCount=0
         for(i in 1..20){
             val page=page(request(path,body(i)).json);rawCount+=page.items.size
+            val before=result.size
             for(item in page.items){
                 val p=(if(ch==Channel.ZTO)CarrierParser.zto(item,sent) else CarrierParser.yto(item,sent))
                     ?:throw ApiFailure(ch.label+"包裹数据无法解析")
@@ -210,12 +231,12 @@ class CarrierClient(private val c:Context,private val ch:Channel){
             }
             val more=page.pages?.let{i<it}?:page.total?.let{rawCount<it}?:(page.items.size>=50)
             if(!more)return result.values.toList()
-            if(page.items.isEmpty())break
+            if(page.items.isEmpty()||result.size==before)break
         }
         throw ApiFailure(ch.label+"分页不完整，请重试")
     }
-    suspend fun parcels():List<Parcel>{
-        val current=CarrierCredentials.load(c,ch)?:throw CarrierSessionRequired(ch)
+    suspend fun parcels(days:Int=180):List<Parcel>{
+        val current=CarrierCredentials.read(c,ch)?:throw CarrierSessionRequired(ch)
         if(activeAccount==null&&ch==Channel.YTO)jar.restore((base+"/").toHttpUrl(),current.cookies)
         activeAccount=current.id
         if(ch==Channel.YTO){
@@ -225,9 +246,10 @@ class CarrierClient(private val c:Context,private val ch:Channel){
         }
         val now=ZonedDateTime.now(ZoneId.of("Asia/Shanghai"));val fmt=DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss",Locale.ROOT)
         val result=linkedMapOf<String,Parcel>()
-        for(window in 0..2)for(sent in listOf(false,true)){
+        val range=days.coerceIn(1,180)
+        for(window in 0 until (range+59)/60)for(sent in listOf(false,true)){
             val items=fetch(if(sent)"/Order_GetList" else "/Order_GetReceiveList",sent){page->
-                JSONObject().put("startTime",now.minusDays((window+1)*60L).format(fmt)).put("endTime",now.minusDays(window*60L).format(fmt))
+                JSONObject().put("startTime",now.minusDays(minOf(range.toLong(),(window+1)*60L)).format(fmt)).put("endTime",now.minusDays(window*60L).format(fmt))
                     .put("keyword","").put("pageIndex",page).put("pageSize",50).apply{
                         if(!sent){put("statusList",JSONArray());put("contactLabelValues",JSONArray());put("loadMore",false)}
                     }

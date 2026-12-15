@@ -47,4 +47,24 @@ class ParcelTest {
         val p=CarrierParser.zto(JSONObject("""{"billCode":"TEST-NEG","orderBillStatus":"SIGNED","latestTrace":{"traceTypeDesc":"未签收"}}"""),false)!!
         assertFalse(p.signed)
     }
+    @Test fun sessionAndIncrementalPolicy(){
+        assertEquals(AccountState.EXPIRED,AccountPolicy.state("a","a",AccountState.EXPIRED))
+        assertEquals(AccountState.SAVED,AccountPolicy.state("b","a",AccountState.EXPIRED))
+        assertEquals(AccountState.NOT_LOGGED_IN,AccountPolicy.state(null,"a",AccountState.EXPIRED))
+        assertTrue(AccountPolicy.expired(Channel.ZTO,200,"S209",true))
+        assertFalse(AccountPolicy.expired(Channel.ZTO,401,"S209",false))
+        val signed=Parcel("A",status="已签收")
+        assertEquals(30,AccountPolicy.window(listOf(signed),1000,2000,false))
+        assertEquals(180,AccountPolicy.window(listOf(Parcel("A")),1000,2000,false))
+        assertEquals(180,AccountPolicy.window(listOf(signed),1000,2000,true))
+        assertEquals(listOf(signed),AccountPolicy.merge(listOf(signed),emptyList(),false))
+        assertTrue(AccountPolicy.merge(listOf(signed),emptyList(),true).isEmpty())
+    }
+    @Test fun batchOperations(){
+        assertEquals(listOf("A","B"),AccountPolicy.numbers(listOf(" A ","a","B","bad\nline","")))
+        val ready=Parcel("A",pickup="3-2-105",status="待取件")
+        val signed=Parcel("B",pickup="old",status="已签收")
+        assertEquals(listOf("3-2-105"),AccountPolicy.codes(listOf("A","B"),listOf(ready,signed)))
+        assertEquals(setOf("B"),AccountPolicy.archived(listOf("A","B"),listOf(ready,signed)))
+    }
 }
