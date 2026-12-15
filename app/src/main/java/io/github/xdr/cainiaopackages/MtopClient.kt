@@ -1,6 +1,9 @@
 package io.github.xdr.cainiaopackages
 
 import android.webkit.CookieManager
+import android.content.Context
+import kotlinx.coroutines.ensureActive
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -25,13 +28,14 @@ object MtopClient {
     private fun cookie(header:String,key:String)=header.split(';').map{it.trim()}.firstOrNull{it.substringBefore('=')==key}?.substringAfter('=').orEmpty()
     fun accountKey():String?=cookie(cookies(host+"/"),"unb").takeIf{it.isNotBlank()}?.let{digest("SHA-256",it)}
     private fun digest(algorithm:String,s:String)=MessageDigest.getInstance(algorithm).digest(s.toByteArray(Charsets.UTF_8)).joinToString(""){"%02x".format(it.toInt() and 255)}
-    private suspend fun request(api:String,data:JSONObject):JSONObject=gate.withLock {
+    private suspend fun request(c:Context,api:String,data:JSONObject):JSONObject=gate.withLock {
         withContext(Dispatchers.IO) {
             val endpoint="$host/h5/${api.lowercase(Locale.ROOT)}/1.0/"
             val payload=data.toString()
             repeat(3) {
                 val header=cookies(endpoint)
-                if(cookie(header,"unb").isBlank()) throw SessionRequired()
+                val identity=accountKey()?:throw SessionRequired()
+                if(cookie(header,"unb").isBlank()||SessionLedger.state(c,Channel.TAOBAO,identity)==AccountState.EXPIRED)throw SessionRequired()
                 val token=cookie(header,"_m_h5_tk").substringBefore('_')
                 val timestamp=System.currentTimeMillis().toString()
                 val sign=digest("MD5","$token&$timestamp&$appKey&$payload")
@@ -43,6 +47,11 @@ object MtopClient {
                     .addQueryParameter("data",payload).build()
                 val req=Request.Builder().url(url).header("Referer","https://h5.m.taobao.com/").header("Cookie",header).build()
                 http.newCall(req).execute().use { response ->
+                    coroutineContext.ensureActive()
+                    if(accountKey()!=identity)throw SessionRequired()
+                    if(response.code==401){
+                        SessionLedger.record(c,Channel.TAOBAO,identity,AccountState.EXPIRED);throw SessionRequired()
+                    }
                     val jar=CookieManager.getInstance()
                     response.headers("Set-Cookie").forEach{jar.setCookie(endpoint,it)}
                     jar.flush()
@@ -50,7 +59,9 @@ object MtopClient {
                     val json=try { JSONObject(response.body?.string().orEmpty()) } catch(_:Exception){throw ApiFailure("接口返回格式异常")}
                     val ret=json.optJSONArray("ret")?.optString(0).orEmpty().substringBefore("::").uppercase(Locale.ROOT)
                     if(ret.startsWith("SUCCESS")) return@withContext json
-                    if(ret.contains("SESSION_EXPIRED")||ret.contains("NO_LOGIN")) throw SessionRequired()
+                    if(ret.contains("SESSION_EXPIRED")||ret.contains("NO_LOGIN")){
+                        SessionLedger.record(c,Channel.TAOBAO,identity,AccountState.EXPIRED);throw SessionRequired()
+                    }
                     // Only normal MTOP token lifecycle; never retry risk-control or verification challenges.
                     if(!ret.contains("TOKEN_EXPIRED")&&!ret.contains("TOKEN_EMPTY")&&!ret.contains("TOKEN_ILLEGAL")) throw ApiFailure("接口拒绝请求，请在官方登录页检查账号状态")
                 }
@@ -58,33 +69,33 @@ object MtopClient {
             throw ApiFailure("会话令牌未能更新，请重新登录")
         }
     }
-    suspend fun packages():List<Parcel> {
+    suspend fun packages(c:Context):List<Parcel> {
         val result=linkedMapOf<String,Parcel>()
-        for(page in 1..10) {
-            val json=request("mtop.cainiao.lpc.packageservice.queryPdsPackageDataList",JSONObject()
+        for(page in 1..20) {
+            val json=request(c,"mtop.cainiao.lpc.packageservice.queryPdsPackageDataList",JSONObject()
                 .put("pageSize",50).put("currentPage",page).put("needTemporality",false)
                 .put("needDynInfo","{'needFindTemporality':true,'needAppointment':true}"))
             val outer=json.optJSONObject("data")?:throw ApiFailure("接口数据结构变化")
             val inner=outer.optJSONObject("data")?:outer
             val entries=inner.optJSONArray("packages")?:throw ApiFailure("接口未返回包裹列表")
-            if(entries.length()==0) break
+            if(entries.length()==0) return result.values.toList()
             val parsed=array(entries).mapNotNull(ParcelParser::parse)
-            if(parsed.isEmpty()) throw ApiFailure("包裹数据无法解析")
+            if(parsed.size!=entries.length()) throw ApiFailure("包裹数据无法完整解析")
             val before=result.size
             parsed.forEach{result.putIfAbsent(it.mailNo.uppercase(Locale.ROOT),it)}
-            if(result.size==before) break
+            if(result.size==before) throw ApiFailure("分页重复，已保留原缓存")
         }
-        return result.values.toList()
+        throw ApiFailure("达到分页上限，已保留原缓存")
     }
-    suspend fun trace(mailNo:String):Trace {
-        val primary=request("mtop.cainiao.logisticsdetail.packages.pid.orderCode.mailNo.get",JSONObject().put("mailNo",mailNo))
+    suspend fun trace(c:Context,mailNo:String):Trace {
+        val primary=request(c,"mtop.cainiao.logisticsdetail.packages.pid.orderCode.mailNo.get",JSONObject().put("mailNo",mailNo))
         val first=parseTrace(primary)
         if(first.nodes.isNotEmpty()) return first
-        val cp=request("mtop.taobao.logisticsDetailTraceQueryService.queryCpByMailNo",JSONObject().put("mailNo",mailNo))
+        val cp=request(c,"mtop.taobao.logisticsDetailTraceQueryService.queryCpByMailNo",JSONObject().put("mailNo",mailNo))
         val cpCode=array(cp.optJSONObject("data")?.opt("result")).firstOrNull()?.str("tpCode","cpCode").orEmpty()
         val data=JSONObject().put("mailNo",mailNo).put("cpCode",cpCode).put("actor","RECEIVER")
         listOf("isShowAllDetail","isShowExceptionDetail","isShowExpressMan","isShowConsignDetail","isShowDeliveryProgress","isShowStationProxyOrder","isShowServiceProvider","isStandard","isUnique","ignoreInvalidNode").forEach{data.put(it,true)}
-        return parseTrace(request("mtop.taobao.logisticstracedetailservice.queryalltrace",data))
+        return parseTrace(request(c,"mtop.taobao.logisticstracedetailservice.queryalltrace",data))
     }
     private fun parseTrace(json:JSONObject):Trace {
         val outer=obj(json.opt("data"));val inner=outer.optJSONObject("data")?:outer

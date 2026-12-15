@@ -5,6 +5,9 @@ import android.webkit.CookieManager
 import android.util.AtomicFile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -19,7 +22,7 @@ import kotlin.coroutines.resume
 @Serializable
 data class Snapshot(val account:String,val parcels:List<Parcel> = emptyList(),
     val manual:List<ManualParcel> = emptyList(),val archived:Set<String> = emptySet(),
-    val updated:Long=0,@Transient val warnings:List<String> = emptyList())
+    val updated:Long=0,val fullAt:Long=0,val notes:Map<String,String> = emptyMap(),@Transient val warnings:List<String> = emptyList())
 
 object ParcelRepository {
     private val gate=Mutex()
@@ -48,47 +51,80 @@ object ParcelRepository {
         val raw=Channel.entries.mapNotNull{ch->keys[ch]?.let{raw(c,ch,it)}}
         val meta=read(metaFile(c))?.takeIf{it.account==key}
             ?:if(keys.size==1&&keys.containsKey(Channel.TAOBAO))read(legacy(c))?.takeIf{it.account==keys[Channel.TAOBAO]} else null
-        return Snapshot(key,ParcelMerger.merge(raw.flatMap{it.parcels}),meta?.manual.orEmpty(),meta?.archived.orEmpty(),raw.maxOfOrNull{it.updated}?:0)
+        return Snapshot(key,ParcelMerger.merge(raw.flatMap{it.parcels}),meta?.manual.orEmpty(),meta?.archived.orEmpty(),raw.maxOfOrNull{it.updated}?:0,notes=meta?.notes.orEmpty())
     }
     fun cached(c:Context):Snapshot?=aggregate(c,accounts(c))
-    suspend fun refresh(c:Context):Snapshot=gate.withLock{
+    fun states(c:Context):Map<Channel,AccountState>{
+        val keys=accounts(c)
+        return Channel.entries.associateWith{SessionLedger.state(c,it,keys[it])}
+    }
+    fun canSync(c:Context)=states(c).values.any{it!=AccountState.NOT_LOGGED_IN&&it!=AccountState.EXPIRED}
+    fun lastSync(c:Context,ch:Channel):Long=accounts(c)[ch]?.let{raw(c,ch,it)?.updated}?:0
+    private data class Result(val channel:Channel,val id:String,val fresh:List<Parcel>?,val full:Boolean,val error:Exception?)
+    suspend fun refresh(c:Context,only:Channel?=null,forceFull:Boolean=false,onProgress:suspend(Snapshot)->Unit={}):Snapshot=gate.withLock{
         withContext(Dispatchers.IO){
             val keys=accounts(c);if(keys.isEmpty())throw SessionRequired()
             val previous=aggregate(c,keys)
-            val warnings=mutableListOf<String>();var success=0
-            for(ch in Channel.entries){
-                val id=keys[ch]?:continue
-                try{
-                    val fresh=if(ch==Channel.TAOBAO)MtopClient.packages() else CarrierClient(c,ch).parcels()
-                    if(accounts(c)[ch]!=id)throw ApiFailure(ch.label+"账号发生变化")
-                    save(rawFile(c,ch),Snapshot(id,parcels=fresh,updated=System.currentTimeMillis()))
-                    success++
-                }catch(e:CancellationException){throw e}
-                catch(e:Exception){warnings.add(when(e){
-                    is CarrierSessionRequired->e.message.orEmpty()
-                    is SessionRequired->"淘宝登录已过期，请重新登录"
-                    is ApiFailure->ch.label+"："+e.message.orEmpty()
-                    else->ch.label+"同步失败，请检查网络后重试"
-                })}
+            val eligible=keys.filter{(ch,id)->(only==null||ch==only)&&SessionLedger.state(c,ch,id)!=AccountState.EXPIRED}
+            val warnings=mutableListOf<String>()
+            if(eligible.isEmpty())return@withContext previous?:throw SessionRequired()
+            coroutineScope {
+                val results=kotlinx.coroutines.channels.Channel<Result>(eligible.size)
+                eligible.forEach{(ch,id)->async {
+                    val old=raw(c,ch,id)
+                    val days=if(ch==Channel.ZTO)AccountPolicy.window(old?.parcels,old?.fullAt?:0,System.currentTimeMillis(),forceFull)else 180
+                    val outcome=try{
+                        val fresh=withTimeoutOrNull(90_000L){
+                            if(ch==Channel.TAOBAO)MtopClient.packages(c) else CarrierClient(c,ch).parcels(days)
+                        }?:throw ApiFailure("渠道同步超时")
+                        Result(ch,id,fresh,days==180,null)
+                    }catch(e:CancellationException){throw e}catch(e:Exception){Result(ch,id,null,false,e)}
+                    results.send(outcome)
+                }}
+                repeat(eligible.size){
+                    val result=results.receive();val ch=result.channel;val id=result.id
+                    if(accounts(c)[ch]!=id)return@repeat
+                    if(result.fresh!=null){
+                        val old=raw(c,ch,id);val now=System.currentTimeMillis()
+                        val before=aggregate(c,keys)
+                        val merged=AccountPolicy.merge(old?.parcels.orEmpty(),result.fresh,result.full)
+                        save(rawFile(c,ch),Snapshot(id,parcels=merged,updated=now,fullAt=if(result.full)now else old?.fullAt?:0))
+                        SessionLedger.record(c,ch,id,AccountState.VERIFIED)
+                        val after=aggregate(c,accounts(c))
+                        if(old!=null&&before!=null&&after!=null&&before.account==after.account)
+                            ParcelNotifications.notifyArrivals(c,before.parcels.filter{!it.sent},after.parcels.filter{!it.sent})
+                    }else{
+                        val expired=result.error is CarrierSessionRequired||result.error is SessionRequired
+                        SessionLedger.record(c,ch,id,if(expired)AccountState.EXPIRED else AccountState.FAILED)
+                        if(!expired)warnings.add(ch.label+"："+(result.error?.message?:"同步失败"))
+                    }
+                    aggregate(c,accounts(c))?.let{onProgress(it.copy(warnings=warnings.toList()))}
+                }
+                results.close()
             }
             val fresh=aggregate(c,accounts(c))?:throw SessionRequired()
-            if(success==0&&fresh.updated==0L)throw ApiFailure(warnings.joinToString("；"))
-            ParcelWidget.updateAll(c)
-            if(success>0&&previous!=null&&previous.account==fresh.account&&previous.updated>0L)
-                ParcelNotifications.notifyArrivals(c,previous.parcels.filter{!it.sent},fresh.parcels.filter{!it.sent})
             fresh.copy(warnings=warnings)
         }
     }
-    suspend fun trace(c:Context,no:String,preferred:Set<Channel> = emptySet()):Trace{
+    private data class TraceEntry(val trace:Trace,val time:Long)
+    private val traces=object:LinkedHashMap<String,TraceEntry>(128,0.75f,true){
+        override fun removeEldestEntry(eldest:MutableMap.MutableEntry<String,TraceEntry>?)=size>100
+    }
+    suspend fun trace(c:Context,no:String,preferred:Set<Channel> = emptySet(),force:Boolean=false):Trace{
         val keys=accounts(c)
-        val channels=Channel.entries.filter{it in keys && (preferred.isEmpty()||it in preferred)}
+        val channels=Channel.entries.filter{it in keys && SessionLedger.state(c,it,keys[it])!=AccountState.EXPIRED && (preferred.isEmpty()||it in preferred)}
         if(channels.isEmpty())throw SessionRequired()
         var last:Exception?=null;var empty:Trace?=null
         for(ch in channels){
+            val key=ch.name+":"+keys[ch]+":"+no.uppercase(java.util.Locale.ROOT)
             try{
-                val result=if(ch==Channel.TAOBAO)MtopClient.trace(no) else CarrierClient(c,ch).trace(no)
+                if(!force)synchronized(traces){traces[key]?.takeIf{System.currentTimeMillis()-it.time in 0L until 300000L}?.trace}?.let{return it}
+                val result=if(ch==Channel.TAOBAO)MtopClient.trace(c,no) else CarrierClient(c,ch).trace(no)
                 if(accounts(c)[ch]!=keys[ch])throw CarrierSessionRequired(ch)
-                if(result.nodes.isNotEmpty())return result
+                if(result.nodes.isNotEmpty()){
+                    synchronized(traces){traces[key]=TraceEntry(result,System.currentTimeMillis())}
+                    return result
+                }
                 empty=result
             }catch(e:CancellationException){throw e}
             catch(e:Exception){last=e}
@@ -119,11 +155,12 @@ object ParcelRepository {
                 android.webkit.WebStorage.getInstance().deleteAllData()
             }
         }else CarrierCredentials.clear(c,ch)
+        SessionLedger.reset(c,ch)
+        synchronized(traces){traces.clear()}
         withContext(Dispatchers.IO){
             rawFile(c,ch).delete()
             if(ch==Channel.TAOBAO)legacy(c).delete()
             metaFile(c).delete()
-            ParcelWidget.updateAll(c)
         }
     }
 }

@@ -65,7 +65,9 @@ object CarrierCredentials {
     }
     @Synchronized fun login(c:Context,ch:Channel,phone:String,token:String,cookies:List<String> = emptyList()){
         require(ch!=Channel.TAOBAO&&phone.length==11&&token.isNotBlank())
-        save(c,ch,CarrierCredential(UUID.randomUUID().toString(),phone,token,cookies))
+        val previous=load(c,ch)
+        save(c,ch,CarrierCredential(previous?.takeIf{it.phone==phone}?.id?:UUID.randomUUID().toString(),phone,token,cookies))
+        SessionLedger.reset(c,ch)
     }
     @Synchronized fun updateSession(c:Context,ch:Channel,old:CarrierCredential,token:String,cookies:List<String>){
         val current=load(c,ch)
@@ -74,7 +76,11 @@ object CarrierCredentials {
             if(next!=current)save(c,ch,next)
         }
     }
-    @Synchronized fun clear(c:Context,ch:Channel){file(c,ch).delete()}
+    @Synchronized fun clear(c:Context,ch:Channel){
+        file(c,ch).delete()
+        if(file(c,ch).baseFile.exists())throw ApiFailure("无法删除本地登录凭据")
+        SessionLedger.reset(c,ch)
+    }
 }
 
 private class SessionCookies:CookieJar {
@@ -112,6 +118,7 @@ class CarrierClient(private val c:Context,private val ch:Channel){
     private suspend fun request(path:String,body:Any?=null,query:Map<String,String> = emptyMap(),auth:Boolean=true,get:Boolean=false):Reply=withContext(Dispatchers.IO){
         val credential=if(auth)CarrierCredentials.load(c,ch)?:throw CarrierSessionRequired(ch) else null
         if(credential!=null){
+            if(SessionLedger.state(c,ch,credential.id)==AccountState.EXPIRED)throw CarrierSessionRequired(ch)
             if(activeAccount!=null&&activeAccount!=credential.id)throw CarrierSessionRequired(ch)
             if(activeAccount==null&&ch==Channel.YTO)jar.restore((base+"/").toHttpUrl(),credential.cookies)
             activeAccount=credential.id
@@ -123,13 +130,20 @@ class CarrierClient(private val c:Context,private val ch:Channel){
         if(credential!=null)builder.header(if(ch==Channel.ZTO)"x-token" else "jwt-token",credential.token)
         if(get)builder.get() else builder.post((body?.toString()?: "").toRequestBody(if(body!=null)media else null))
         http.newCall(builder.build()).execute().use{r->
-            if(r.code==401)throw CarrierSessionRequired(ch)
+            if(credential!=null&&CarrierCredentials.load(c,ch)?.id!=credential.id)throw CarrierSessionRequired(ch)
+            if(AccountPolicy.expired(ch,r.code,"",auth)){
+                credential?.let{SessionLedger.record(c,ch,it.id,AccountState.EXPIRED)}
+                throw CarrierSessionRequired(ch)
+            }
             if(!r.isSuccessful)throw ApiFailure(ch.label+"请求失败（HTTP "+r.code+"）")
             val parsed=try{JSONTokener(r.body?.string().orEmpty()).nextValue()}catch(_:Exception){throw ApiFailure(ch.label+"接口返回格式异常")}
             if(parsed !is JSONObject && parsed !is JSONArray)throw ApiFailure(ch.label+"接口返回格式异常")
             val dict=parsed as? JSONObject
             val code=dict?.str("statusCode","code").orEmpty()
-            if((ch==Channel.ZTO&&code=="S208")||(ch==Channel.YTO&&code=="10001"))throw CarrierSessionRequired(ch)
+            if(AccountPolicy.expired(ch,r.code,code,auth)){
+                credential?.let{SessionLedger.record(c,ch,it.id,AccountState.EXPIRED)}
+                throw CarrierSessionRequired(ch)
+            }
             if(ch==Channel.ZTO&&dict?.opt("status")!=true)throw ApiFailure("中通接口拒绝请求，请检查账号或官方验证")
             if(ch==Channel.YTO&&(code !in setOf("","0","200","success","SUCCESS")||dict?.opt("success")==false||dict?.opt("status")==false))
                 throw ApiFailure("圆通接口拒绝请求，请检查验证码或账号状态")
@@ -203,6 +217,7 @@ class CarrierClient(private val c:Context,private val ch:Channel){
         val result=linkedMapOf<String,Parcel>();var rawCount=0
         for(i in 1..20){
             val page=page(request(path,body(i)).json);rawCount+=page.items.size
+            val before=result.size
             for(item in page.items){
                 val p=(if(ch==Channel.ZTO)CarrierParser.zto(item,sent) else CarrierParser.yto(item,sent))
                     ?:throw ApiFailure(ch.label+"包裹数据无法解析")
@@ -210,11 +225,11 @@ class CarrierClient(private val c:Context,private val ch:Channel){
             }
             val more=page.pages?.let{i<it}?:page.total?.let{rawCount<it}?:(page.items.size>=50)
             if(!more)return result.values.toList()
-            if(page.items.isEmpty())break
+            if(page.items.isEmpty()||result.size==before)break
         }
         throw ApiFailure(ch.label+"分页不完整，请重试")
     }
-    suspend fun parcels():List<Parcel>{
+    suspend fun parcels(days:Int=180):List<Parcel>{
         val current=CarrierCredentials.load(c,ch)?:throw CarrierSessionRequired(ch)
         if(activeAccount==null&&ch==Channel.YTO)jar.restore((base+"/").toHttpUrl(),current.cookies)
         activeAccount=current.id
@@ -225,9 +240,10 @@ class CarrierClient(private val c:Context,private val ch:Channel){
         }
         val now=ZonedDateTime.now(ZoneId.of("Asia/Shanghai"));val fmt=DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss",Locale.ROOT)
         val result=linkedMapOf<String,Parcel>()
-        for(window in 0..2)for(sent in listOf(false,true)){
+        val range=days.coerceIn(1,180)
+        for(window in 0 until (range+59)/60)for(sent in listOf(false,true)){
             val items=fetch(if(sent)"/Order_GetList" else "/Order_GetReceiveList",sent){page->
-                JSONObject().put("startTime",now.minusDays((window+1)*60L).format(fmt)).put("endTime",now.minusDays(window*60L).format(fmt))
+                JSONObject().put("startTime",now.minusDays(minOf(range.toLong(),(window+1)*60L)).format(fmt)).put("endTime",now.minusDays(window*60L).format(fmt))
                     .put("keyword","").put("pageIndex",page).put("pageSize",50).apply{
                         if(!sent){put("statusList",JSONArray());put("contactLabelValues",JSONArray());put("loadMore",false)}
                     }
