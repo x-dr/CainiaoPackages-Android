@@ -69,12 +69,12 @@ class MainActivity:ComponentActivity(){
         }
     }
 }
-private fun copy(c:Context,value:String){
+internal fun copy(c:Context,value:String){
     if(value.isBlank()) return
     (c.getSystemService(ClipboardManager::class.java) ?: return).setPrimaryClip(ClipData.newPlainText("包裹信息",value))
     if(Build.VERSION.SDK_INT<33) Toast.makeText(c,"已复制",Toast.LENGTH_SHORT).show()
 }
-private fun message(e:Exception)=when(e){is SessionRequired->e.message.orEmpty();is CarrierSessionRequired->e.message.orEmpty();is ApiFailure->e.message.orEmpty();else->"网络或本地数据异常，请稍后重试"}
+internal fun message(e:Exception)=when(e){is SessionRequired->e.message.orEmpty();is CarrierSessionRequired->e.message.orEmpty();is ApiFailure->e.message.orEmpty();else->"网络或本地数据异常，请稍后重试"}
 private enum class Tab(val label:String,val channel:Channel?=null){ALL("全部"),TAOBAO("淘宝",Channel.TAOBAO),ZTO("中通",Channel.ZTO),YTO("圆通",Channel.YTO),READY("待取"),TRANSIT("运输"),SIGNED("签收"),FRIEND("亲友"),SENT("寄件"),MANUAL("手动")}
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -132,7 +132,17 @@ private fun ParcelApp(){
         }
     }
     LaunchedEffect(Unit){snapshot=ParcelRepository.cached(c);if(loggedIn) refresh()}
-    BackHandler(login||carrierLogin!=null||queryOpen||selected!=null||account||choosing){when{login->{login=false;accounts=ParcelRepository.accounts(c);snapshot=ParcelRepository.cached(c)};carrierLogin!=null->carrierLogin=null;queryOpen->queryOpen=false;selected!=null->selected=null;account->account=false;choosing->stopChoosing()}}
+    DisposableEffect(activityContext){
+        val owner=activityContext as? androidx.lifecycle.LifecycleOwner
+        val observer=androidx.lifecycle.LifecycleEventObserver{_,event->
+            if(event==androidx.lifecycle.Lifecycle.Event.ON_RESUME&&!busy){
+                accounts=ParcelRepository.accounts(c);states=ParcelRepository.states(c);snapshot=ParcelRepository.cached(c)
+            }
+        }
+        owner?.lifecycle?.addObserver(observer)
+        onDispose{owner?.lifecycle?.removeObserver(observer)}
+    }
+    BackHandler(login||carrierLogin!=null||queryOpen||selected!=null||account||choosing){when{login->{login=false;accounts=ParcelRepository.accounts(c);snapshot=ParcelRepository.cached(c)};carrierLogin!=null->carrierLogin=null;queryOpen->queryOpen=false;selected!=null->selected=null;account->account=false;choosing->stopChoosing();else->Unit}}
     carrierLogin?.let{ch->
         CarrierLoginScreen(ch,onCancel={carrierLogin=null},onDone={
             carrierLogin=null;accounts=ParcelRepository.accounts(c);snapshot=ParcelRepository.cached(c)
@@ -140,7 +150,7 @@ private fun ParcelApp(){
         });return
     }
     if(login){
-        LoginScreen(onCancel={login=false;accounts=ParcelRepository.accounts(c);snapshot=ParcelRepository.cached(c)},onDone={
+        LoginScreen(onCancel={login=false;accounts=ParcelRepository.accounts(c);states=ParcelRepository.states(c);snapshot=ParcelRepository.cached(c)},onDone={
             CookieManager.getInstance().flush()
             SessionLedger.reset(c,Channel.TAOBAO)
             accounts=ParcelRepository.accounts(c)
@@ -151,12 +161,12 @@ private fun ParcelApp(){
         return
     }
     if(queryOpen){
-        QueryScreen(snapshot?.manual.orEmpty(),onBack={queryOpen=false},onQuery={no->
+        QueryScreen(snapshot?.manual.orEmpty(),onBack={queryOpen=false;states=ParcelRepository.states(c)},onQuery={no->
             val result=ParcelRepository.manual(c,no);snapshot=result.first;result.second
         },onRemove={no->scope.launch{snapshot=ParcelRepository.update(c){it.copy(manual=it.manual.filter{m->m.mailNo!=no})}}})
         return
     }
-    selected?.let{p->DetailScreen(p,onBack={selected=null});return}
+    selected?.let{p->DetailScreen(p,onBack={selected=null;states=ParcelRepository.states(c)});return}
     if(account){
         AccountScreen(
             accounts=accounts.keys, states=states, busy=busy, background=background,updated=snapshot?.updated?:0,
@@ -326,286 +336,6 @@ private fun ParcelApp(){
             scope.launch{snapshot=ParcelRepository.update(c){s->if(s.account!=key)s else s.copy(archived=s.archived+ids)}}
             confirmArchive=false;stopChoosing()
         }){Text("归档")}},dismissButton={TextButton(onClick={confirmArchive=false}){Text("取消")}})
-}
-
-@Composable
-private fun Pill(text:String,color:Color=MaterialTheme.colorScheme.primary){
-    Surface(shape=RoundedCornerShape(50),color=color.copy(alpha=0.12f)){
-        Text(text,Modifier.padding(horizontal=8.dp,vertical=4.dp),style=MaterialTheme.typography.labelMedium,color=color)
-    }
-}
-
-@Composable
-private fun ParcelImage(p:Parcel,size:Int=54){
-    Box(
-        Modifier.size(size.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceVariant),
-        contentAlignment=Alignment.Center
-    ){
-        if(p.image.startsWith("https://",ignoreCase=true)) AsyncImage(
-            coil.request.ImageRequest.Builder(LocalContext.current).data(p.image).size(220).crossfade(false).build(),
-            contentDescription=null,modifier=Modifier.fillMaxSize(),contentScale=ContentScale.Fit)
-        else Text("包裹",style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-}
-
-@Composable
-private fun Meta(text:String){
-    if(text.isNotBlank()) Text(text,style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun ParcelTags(p:Parcel){
-    FlowRow(horizontalArrangement=Arrangement.spacedBy(5.dp),verticalArrangement=Arrangement.spacedBy(4.dp)){
-        if(p.friend) Pill("亲友件",MaterialTheme.colorScheme.tertiary)
-        if(p.sent) Pill("寄件")
-        if(p.channels.size>1) Pill(p.channels.joinToString("+"){it.label})
-        if(p.sourceName.isNotBlank()) Pill(if(p.sourceName=="末端非淘包裹") "非淘包裹" else p.sourceName)
-    }
-}
-
-@Composable
-private fun PickupCard(p:Parcel){
-    if(!p.signed && (p.pickup.isNotBlank()||p.codeHidden)){
-        Surface(Modifier.fillMaxWidth(),shape=RoundedCornerShape(12.dp),color=MaterialTheme.colorScheme.primaryContainer){
-            Row(Modifier.padding(12.dp),verticalAlignment=Alignment.CenterVertically){
-                Text("取件码",Modifier.weight(1f),style=MaterialTheme.typography.labelLarge,color=MaterialTheme.colorScheme.onPrimaryContainer)
-                Text(if(p.pickup.isNotBlank()) p.pickup else "见短信 / 菜鸟 App",
-                    fontWeight=FontWeight.Bold,
-                    style=if(p.pickup.isNotBlank()) MaterialTheme.typography.titleLarge else MaterialTheme.typography.bodyMedium,
-                    color=MaterialTheme.colorScheme.onPrimaryContainer)
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable private fun ParcelCard(p:Parcel,onClick:()->Unit,onLong:()->Unit,compact:Boolean=false,note:String="",choosing:Boolean=false,checked:Boolean=false){
-    Card(Modifier.fillMaxWidth().combinedClickable(onClick=onClick,onLongClick=onLong),
-        shape=RoundedCornerShape(18.dp),colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surface)){
-        if(compact&&p.signed){
-            Row(Modifier.padding(10.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                if(choosing)Checkbox(checked,{onClick()})
-                ParcelImage(p,36)
-                Column(Modifier.weight(1f)){
-                    Text(p.title.ifBlank{p.company+"包裹"},maxLines=1,overflow=TextOverflow.Ellipsis,fontWeight=FontWeight.SemiBold)
-                    Meta(p.company+" · "+p.mailNo)
-                    if(note.isNotBlank())Meta("备注 · "+note)
-                }
-                Text("已签收",style=MaterialTheme.typography.labelSmall)
-            }
-        }else Column(Modifier.padding(14.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
-            Row(verticalAlignment=Alignment.CenterVertically){
-                if(choosing)Checkbox(checked,{onClick()})
-                Text(p.label,color=if(p.signed) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
-                    fontWeight=FontWeight.SemiBold,modifier=Modifier.weight(1f))
-                Text("›",style=MaterialTheme.typography.titleLarge,color=MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            ParcelTags(p)
-            Row(horizontalArrangement=Arrangement.spacedBy(10.dp)){
-                ParcelImage(p)
-                Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(4.dp)){
-                    Text(p.title.ifBlank{p.company.ifBlank{"快递"}+"包裹"},style=MaterialTheme.typography.titleSmall,
-                        fontWeight=FontWeight.SemiBold,maxLines=2,overflow=TextOverflow.Ellipsis)
-                    if(p.shop.isNotBlank()) Meta("店铺 · "+p.shop)
-                    if(p.sender.isNotBlank()) Meta("寄件方 · "+p.sender)
-                    Meta(listOf(p.company,p.mailNo).filter{it.isNotBlank()}.joinToString(" · "))
-                }
-            }
-            if(note.isNotBlank()) Meta("备注 · "+note)
-            if(p.recipient.isNotBlank()) Meta("收件人 · "+p.recipient)
-            if(p.station.isNotBlank()) Meta("驿站 · "+p.station)
-            Meta(p.route)
-            if(p.signedAt.isNotBlank()&&p.signed) Meta("签收 · "+p.signedAt)
-            else if(p.updated.isNotBlank()) Meta("更新 · "+p.updated)
-            PickupCard(p)
-            if(p.latest.isNotBlank()&&!p.signed) Text(p.latest,maxLines=2,overflow=TextOverflow.Ellipsis,
-                style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable private fun TraceTimeline(nodes:List<TraceNode>,onCopy:(String)->Unit){
-    Card(Modifier.fillMaxWidth(),shape=RoundedCornerShape(18.dp),
-        colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surface)){
-        Column(Modifier.padding(14.dp)){
-            nodes.forEachIndexed{index,node->
-                key(index,node.time,node.text){
-                    var expanded by remember{mutableStateOf(false)}
-                    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min),horizontalArrangement=Arrangement.spacedBy(12.dp)){
-                        Box(Modifier.width(20.dp).fillMaxHeight(),contentAlignment=Alignment.TopCenter){
-                            if(index<nodes.lastIndex) Box(Modifier.padding(top=12.dp).width(2.dp).fillMaxHeight().background(MaterialTheme.colorScheme.outlineVariant))
-                            Box(Modifier.size(18.dp).background(MaterialTheme.colorScheme.surface,CircleShape),contentAlignment=Alignment.Center){
-                                Box(Modifier.size(if(index==0) 12.dp else 8.dp).background(if(index==0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,CircleShape))
-                            }
-                        }
-                        Column(Modifier.weight(1f).combinedClickable(onClick={expanded=!expanded},onLongClick={onCopy(node.time+"\n"+node.text)})
-                            .padding(bottom=if(index==nodes.lastIndex) 2.dp else 18.dp),verticalArrangement=Arrangement.spacedBy(5.dp)){
-                            if(index==0) Text("最新动态",style=MaterialTheme.typography.labelLarge,color=MaterialTheme.colorScheme.primary)
-                            Meta(node.time)
-                            Text(node.text,style=MaterialTheme.typography.bodyMedium,
-                                color=if(index==0) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines=if(expanded) Int.MAX_VALUE else if(index==0) 5 else 3,overflow=TextOverflow.Ellipsis)
-                            if(node.text.length>24||node.text.contains('\n')) TextButton(onClick={expanded=!expanded},contentPadding=PaddingValues(0.dp)){
-                                Text(if(expanded) "收起" else "展开全文",style=MaterialTheme.typography.labelMedium)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable private fun FieldCard(title:String,fields:List<Pair<String,String>>,onCopy:(String)->Unit){
-    if(fields.isEmpty()) return
-    Text(title,style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.SemiBold)
-    Card(Modifier.fillMaxWidth(),shape=RoundedCornerShape(18.dp),colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surface)){
-        Column(Modifier.padding(horizontal=14.dp)){
-            fields.forEachIndexed{index,(label,value)->
-                Column(Modifier.fillMaxWidth().combinedClickable(onClick={onCopy(value)},onLongClick={onCopy(value)})
-                    .padding(vertical=11.dp),verticalArrangement=Arrangement.spacedBy(3.dp)){
-                    Meta(label)
-                    Text(value,style=MaterialTheme.typography.bodyMedium)
-                }
-                if(index<fields.lastIndex) HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant.copy(alpha=.55f))
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun DetailScreen(p:Parcel,onBack:()->Unit){
-    val c=LocalContext.current
-    var trace by remember(p.mailNo){mutableStateOf<Trace?>(null)}
-    var error by remember(p.mailNo){mutableStateOf("")}
-    var loading by remember(p.mailNo){mutableStateOf(true)}
-    var retry by remember(p.mailNo){mutableIntStateOf(0)}
-    LaunchedEffect(p.mailNo,retry){
-        loading=true;error=""
-        try{trace=ParcelRepository.trace(c,p.mailNo,p.channels,force=retry>0)}
-        catch(e:CancellationException){throw e}
-        catch(e:Exception){error=message(e)}
-        finally{loading=false}
-    }
-    val deliveryFields=setOf("收件地址","驿站","驿站地址","驿站电话","快递员电话","驿站营业")
-    val headerFields=setOf("运单号","状态","商品","快递公司","取件码","线路")
-    Scaffold(containerColor=MaterialTheme.colorScheme.background,topBar={TopAppBar(title={Text("包裹详情")},navigationIcon={TextButton(onClick=onBack){Text("返回")}})}){padding->
-        LazyColumn(Modifier.padding(padding).fillMaxSize(),contentPadding=PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
-            item{
-                Card(Modifier.fillMaxWidth(),shape=RoundedCornerShape(20.dp),colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surface)){
-                    Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
-                        Pill(p.label)
-                        ParcelTags(p)
-                        Row(horizontalArrangement=Arrangement.spacedBy(12.dp)){
-                            ParcelImage(p,64)
-                            Column(Modifier.weight(1f)){
-                                Text(p.title.ifBlank{p.company.ifBlank{"快递"}+"包裹"},style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.SemiBold)
-                                Meta(p.company)
-                            }
-                        }
-                        Row(verticalAlignment=Alignment.CenterVertically){
-                            Text(p.mailNo,Modifier.weight(1f),fontFamily=FontFamily.Monospace,style=MaterialTheme.typography.bodyMedium)
-                            TextButton(onClick={copy(c,p.mailNo)}){Text("复制")}
-                        }
-                        Meta(p.route)
-                        if(p.signed) Meta(p.signedAt.takeIf{it.isNotBlank()}?.let{"签收 · "+it}.orEmpty())
-                        PickupCard(p)
-                    }
-                }
-            }
-            item{Text("物流轨迹",style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.SemiBold)}
-            if(loading) item{Row(Modifier.padding(8.dp),horizontalArrangement=Arrangement.spacedBy(10.dp),verticalAlignment=Alignment.CenterVertically){CircularProgressIndicator(Modifier.size(20.dp));Meta("正在获取物流轨迹…")}}
-            if(error.isNotBlank()) item{
-                Text(error,color=MaterialTheme.colorScheme.error)
-                TextButton(onClick={retry++}){Text("重新加载")}
-            }
-            if(!loading&&error.isBlank()&&trace?.nodes.orEmpty().isEmpty()) item{Meta("暂无物流轨迹")}
-            if(trace?.nodes.orEmpty().isNotEmpty()) item{TraceTimeline(trace?.nodes.orEmpty()){copy(c,it)}}
-            item{FieldCard("包裹信息",p.fields().filter{it.first !in deliveryFields && it.first !in headerFields}){copy(c,it)}}
-            item{FieldCard("配送与联系",p.fields().filter{it.first in deliveryFields}){copy(c,it)}}
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun AccountScreen(
-    accounts:Set<Channel>,states:Map<Channel,AccountState>,busy:Boolean,background:Boolean,
-    updated:Long,compact:Boolean,groupStations:Boolean,onCompact:(Boolean)->Unit,onGroupStations:(Boolean)->Unit,
-    onRefresh:(Channel?,Boolean)->Unit,onBack:()->Unit,onLogin:(Channel)->Unit,
-    onBackground:(Boolean)->Unit,onLogout:(Channel)->Unit
-){
-    Scaffold(containerColor=MaterialTheme.colorScheme.background,topBar={TopAppBar(title={Text("账号管理")},navigationIcon={TextButton(onClick=onBack){Text("返回")}})}){padding->
-        Column(Modifier.padding(padding).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-            verticalArrangement=Arrangement.spacedBy(14.dp)){
-            Meta("连接快递平台，统一查看包裹。")
-            val c=LocalContext.current.applicationContext
-            for(ch in Channel.entries){
-                val connected=ch in accounts
-                val name=when(ch){Channel.TAOBAO->"淘宝 / 菜鸟";Channel.ZTO->"中通快递";Channel.YTO->"圆通速递"}
-                val color=when(ch){Channel.TAOBAO->Color(0xFFF08028);Channel.ZTO->Color(0xFF347BC5);Channel.YTO->Color(0xFF8661C5)}
-                val mark=when(ch){Channel.TAOBAO->"淘";Channel.ZTO->"中";Channel.YTO->"圆"}
-                val phone=if(connected&&ch!=Channel.TAOBAO)CarrierCredentials.load(c,ch)?.phone.orEmpty() else ""
-                Card(Modifier.fillMaxWidth(),shape=RoundedCornerShape(18.dp),colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surface)){
-                    Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
-                        Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)){
-                            PlatformMark(mark,color)
-                            Column(Modifier.weight(1f)){
-                                Text(name,style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.SemiBold)
-                                Meta(if(ch==Channel.TAOBAO) "淘宝账号 · 菜鸟包裹" else "独立账号 · 收件 · 寄件")
-                                if(phone.length==11)Meta(phone.take(3)+"****"+phone.takeLast(4))
-                            }
-                            val state=states[ch]?:AccountState.NOT_LOGGED_IN
-                            Pill(state.label,when(state){AccountState.EXPIRED,AccountState.FAILED->MaterialTheme.colorScheme.error;AccountState.VERIFIED->Color(0xFF31804B);else->MaterialTheme.colorScheme.onSurfaceVariant})
-                        }
-                        HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant)
-                        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                            Button(onClick={onLogin(ch)},enabled=!busy,modifier=Modifier.weight(1f)){Text(if(connected) "重新登录" else "登录账号")}
-                            if(connected)OutlinedButton(onClick={onLogout(ch)},enabled=!busy){Text("退出",color=MaterialTheme.colorScheme.error)}
-                        }
-                        if(connected&&states[ch]!=AccountState.EXPIRED){
-                            TextButton(onClick={onRefresh(ch,false)},enabled=!busy){Text("仅同步"+ch.label)}
-                        }
-                    }
-                }
-            }
-            Text("包裹同步",style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.SemiBold)
-            Card(Modifier.fillMaxWidth(),shape=RoundedCornerShape(18.dp),colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surface)){
-                Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
-                    Row(verticalAlignment=Alignment.CenterVertically){
-                        Column(Modifier.weight(1f)){
-                            Text("后台刷新与到站通知",style=MaterialTheme.typography.titleSmall)
-                            Meta("系统调度约每 30 分钟，不能保证准时。")
-                        }
-                        Switch(checked=background,onCheckedChange=onBackground,enabled=!busy)
-                    }
-                    HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant)
-                    if(updated>0)Meta("最近同步："+java.text.SimpleDateFormat("MM月dd日 HH:mm",Locale.CHINA).format(java.util.Date(updated)))
-                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                        OutlinedButton(onClick={onRefresh(null,false)},enabled=!busy){Text("同步全部")}
-                        OutlinedButton(onClick={onRefresh(null,true)},enabled=!busy){Text("完整同步")}
-                    }
-                }
-            }
-            Text("浏览偏好",style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.SemiBold)
-            Card(Modifier.fillMaxWidth()){
-                Column(Modifier.padding(16.dp)){
-                    Row(verticalAlignment=Alignment.CenterVertically){Text("紧凑显示已签收包裹",Modifier.weight(1f));Switch(compact,onCompact)}
-                    Row(verticalAlignment=Alignment.CenterVertically){Text("待取件按驿站分组",Modifier.weight(1f));Switch(groupStations,onGroupStations)}
-                }
-            }
-            Text("隐私与安全",style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.SemiBold)
-            Meta("淘宝 Cookie 保存在本机 WebView；中通、圆通 Token 使用 Android Keystore 加密保存。已保存凭据不代表会话有效。")
-        }
-    }
-}
-
-@Composable private fun PlatformMark(mark:String,color:Color){
-    Box(Modifier.size(46.dp).background(color.copy(alpha=.14f),RoundedCornerShape(13.dp)),contentAlignment=Alignment.Center){
-        Text(mark,style=MaterialTheme.typography.titleLarge,fontWeight=FontWeight.Bold,color=color)
-    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class,ExperimentalFoundationApi::class)

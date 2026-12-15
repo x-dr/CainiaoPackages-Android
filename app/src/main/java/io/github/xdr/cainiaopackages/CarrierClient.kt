@@ -138,8 +138,10 @@ class CarrierClient(private val c:Context,private val ch:Channel){
                 credential?.let{SessionLedger.record(c,ch,it.id,AccountState.EXPIRED)}
                 throw CarrierSessionRequired(ch)
             }
-            if(!r.isSuccessful)throw ApiFailure(ch.label+"请求失败（HTTP "+r.code+"）")
-            val parsed=try{JSONTokener(r.body?.string().orEmpty()).nextValue()}catch(_:Exception){throw ApiFailure(ch.label+"接口返回格式异常")}
+            val parsed=try{JSONTokener(r.body?.string().orEmpty()).nextValue()}catch(_:Exception){
+                if(!r.isSuccessful)throw ApiFailure(ch.label+"请求失败（HTTP "+r.code+"）")
+                throw ApiFailure(ch.label+"接口返回格式异常")
+            }
             if(parsed !is JSONObject && parsed !is JSONArray)throw ApiFailure(ch.label+"接口返回格式异常")
             val dict=parsed as? JSONObject
             val code=dict?.str("statusCode","code").orEmpty()
@@ -147,6 +149,7 @@ class CarrierClient(private val c:Context,private val ch:Channel){
                 credential?.let{SessionLedger.record(c,ch,it.id,AccountState.EXPIRED)}
                 throw CarrierSessionRequired(ch)
             }
+            if(!r.isSuccessful)throw ApiFailure(ch.label+"请求失败（HTTP "+r.code+"）")
             if(ch==Channel.ZTO&&dict?.opt("status")!=true)throw ApiFailure("中通接口拒绝请求，请检查账号或官方验证")
             if(ch==Channel.YTO&&(code !in setOf("","0","200","success","SUCCESS")||dict?.opt("success")==false||dict?.opt("status")==false))
                 throw ApiFailure("圆通接口拒绝请求，请检查验证码或账号状态")

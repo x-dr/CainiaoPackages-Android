@@ -56,9 +56,12 @@ object ParcelRepository {
     fun cached(c:Context):Snapshot?=aggregate(c,accounts(c))
     fun states(c:Context):Map<Channel,AccountState>{
         val keys=accounts(c)
-        return Channel.entries.associateWith{SessionLedger.state(c,it,keys[it])}
+        return Channel.entries.associateWith{ch->
+            if(ch!=Channel.TAOBAO&&File(c.noBackupFilesDir,"credential-"+ch.name).exists()&&keys[ch]==null)AccountState.FAILED
+            else SessionLedger.state(c,ch,keys[ch])
+        }
     }
-    fun canSync(c:Context)=states(c).values.any{it!=AccountState.NOT_LOGGED_IN&&it!=AccountState.EXPIRED}
+    fun canSync(c:Context)=accounts(c).any{(ch,id)->SessionLedger.state(c,ch,id)!=AccountState.EXPIRED}
     fun lastSync(c:Context,ch:Channel):Long=accounts(c)[ch]?.let{raw(c,ch,it)?.updated}?:0
     private data class Result(val channel:Channel,val id:String,val fresh:List<Parcel>?,val full:Boolean,val error:Exception?)
     suspend fun refresh(c:Context,only:Channel?=null,forceFull:Boolean=false,onProgress:suspend(Snapshot)->Unit={}):Snapshot=gate.withLock{
