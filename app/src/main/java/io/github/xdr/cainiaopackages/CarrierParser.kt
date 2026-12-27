@@ -33,14 +33,13 @@ object CarrierParser {
         is String->when(v.lowercase(Locale.ROOT)){"0","false"->false;"1","true"->true;else->null}
         else->null
     }
-    private fun negative(s:String)=listOf("未签收","待签收","拒签","拒收","拒绝签收","签收失败","签收异常","签收中","未妥投","未取件","待取件","待确认签收").any{s.contains(it)}
     fun zto(item:JSONObject,sent:Boolean):Parcel? {
         val no=item.str("billCode","waybillCode","mailNo","billNo").ifBlank{return null}
         val t=obj(item.opt("latestTrace"));val pick=obj(item.opt("pickAgent"));val ch=obj(item.opt("orderChannel"))
         val traceCode=t.str("traceTypeCode","traceScanType").uppercase(Locale.ROOT)
         var code=first(item.str("orderBillStatus"),traceCode).uppercase(Locale.ROOT)
         var status=first(t.str("traceTypeDesc"),item.str("billStatusDesc","statusDesc","status"))
-        if(!negative(status)&&(code in setOf("SIGNED","SIGN","DELIVERED")||traceCode in setOf("SIGNED","SIGN","DELIVERED","6")||t.str("traceSceneCode")=="SIGNED_PICKUP"||status.contains("已签收")||status.contains("妥投"))){status="已签收";code="SIGNED"}
+        if(!Logistics.negative(status)&&(code in setOf("SIGNED","SIGN","DELIVERED")||traceCode in setOf("SIGNED","SIGN","DELIVERED","6")||t.str("traceSceneCode")=="SIGNED_PICKUP"||status.contains("已签收")||status.contains("妥投"))){status="已签收";code="SIGNED"}
         else if(traceCode=="5"||status.contains("待取")||status.contains("到站")||status.contains("已入库")){status="待取件";code="ARRIVED"}
         val stamp=time(first(t.str("traceTime","time"),item.str("scanTime","formattedScanTime","updateDate")))
         val tag=item.str("contactTag")
@@ -64,7 +63,7 @@ object CarrierParser {
         var code=""
         when(op){
             "751"->{status="待取件";code="ARRIVED"}
-            "745","311","310"->if(!negative(status)){status="已签收";code="SIGN"}
+            "745","311","310"->if(!Logistics.negative(status)){status="已签收";code="SIGN"}
             "710","741","746"->{status=status.ifBlank{"派送中"};code="DELIVERING"}
         }
         val stamp=time(t.str("opTime","time"))
@@ -74,32 +73,10 @@ object CarrierParser {
             route=route(item.str("senderCityName","senderCity"),item.str("receiverCityName","receiverCity")),
             consignAt=time(item.str("canvassTime")),createdAt=time(item.str("orderCreateTime","createTime")),
             sender=item.str("senderName"),channels=setOf(Channel.YTO),sent=sent)
-        return if(p.signed) p.copy(signedAt=stamp) else p
-    }
-}
-
-// Same waybill and direction merge, with the Cainiao product metadata preferred.
-// Raw channel snapshots remain separate and are never overwritten by the merged view.
-object ParcelMerger {
-    fun merge(parcels:List<Parcel>):List<Parcel> {
-        val out=linkedMapOf<String,Parcel>()
-        for(p in parcels){
-            val a=out[p.id]
-            if(a==null){out[p.id]=p;continue}
-            val signed=a.signed||p.signed
-            val winner=if(!a.signed&&p.signed) p else a
-            out[p.id]=a.copy(channels=a.channels+p.channels,
-                company=first(a.company,p.company),title=first(a.title,p.title),image=first(a.image,p.image),shop=first(a.shop,p.shop),
-                status=winner.status,statusCode=winner.statusCode,pickup=if(signed) "" else first(a.pickup,p.pickup),
-                codeHidden=!signed&&a.pickup.isBlank()&&p.pickup.isBlank()&&(a.codeHidden||p.codeHidden),
-                station=first(a.station,p.station),stationAddress=first(a.stationAddress,p.stationAddress),stationPhone=first(a.stationPhone,p.stationPhone),
-                receiver=first(a.receiver,p.receiver),phone=first(a.phone,p.phone),remark=first(a.remark,p.remark),
-                relation=if(a.friend||p.friend) "1" else first(a.relation,p.relation),route=first(a.route,p.route),
-                sender=first(a.sender,p.sender),courier=first(a.courier,p.courier),courierPhone=first(a.courierPhone,p.courierPhone),
-                createdAt=first(a.createdAt,p.createdAt),consignAt=first(a.consignAt,p.consignAt),
-                latest=first(winner.latest,a.latest,p.latest),updated=first(winner.updated,a.updated,p.updated),
-                signedAt=first(winner.signedAt,a.signedAt,p.signedAt),source=first(a.source,p.source),sourceName=first(a.sourceName,p.sourceName))
+        return when {
+            p.signed -> p.copy(signedAt=stamp)
+            p.arrived -> p.copy(pickup=PickupText.code(p.latest),station=first(p.station,PickupText.station(p.latest)))
+            else -> p
         }
-        return out.values.toList()
     }
 }

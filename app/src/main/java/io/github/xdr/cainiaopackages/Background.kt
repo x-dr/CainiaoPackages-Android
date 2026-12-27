@@ -27,8 +27,7 @@ object ParcelNotifications {
     fun notifyArrivals(c:Context,old:List<Parcel>,fresh:List<Parcel>){
         if(!enabled(c)) return
         if(Build.VERSION.SDK_INT>=33 && c.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED) return
-        val previous=old.associateBy{it.mailNo}
-        val count=fresh.count{p->p.arrived && (previous[p.mailNo]?.arrived!=true || (p.pickup.isNotBlank()&&previous[p.mailNo]?.pickup!=p.pickup))}
+        val count=AccountPolicy.arrivals(old,fresh).size
         if(count==0) return
         val manager=c.getSystemService(NotificationManager::class.java)?:return
         manager.createNotificationChannel(NotificationChannel(CHANNEL,"包裹到站",NotificationManager.IMPORTANCE_DEFAULT))

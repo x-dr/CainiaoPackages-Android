@@ -83,7 +83,7 @@ object MtopClient {
             val parsed=array(entries).mapNotNull(ParcelParser::parse)
             if(parsed.size!=entries.length()) throw ApiFailure("包裹数据无法完整解析")
             val before=result.size
-            parsed.forEach{result.putIfAbsent(it.mailNo.uppercase(Locale.ROOT),it)}
+            parsed.forEach{result.putIfAbsent(it.id,it)}
             if(result.size==before) throw ApiFailure("分页重复，已保留原缓存")
         }
         throw ApiFailure("达到分页上限，已保留原缓存")

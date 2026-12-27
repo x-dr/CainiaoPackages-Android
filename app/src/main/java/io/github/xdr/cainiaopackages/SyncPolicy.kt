@@ -8,11 +8,41 @@ object AccountPolicy {
     fun state(identity:String?,storedIdentity:String?,storedState:AccountState?):AccountState =
         if(identity==null)AccountState.NOT_LOGGED_IN else if(identity==storedIdentity&&storedState!=null)storedState else AccountState.SAVED
     fun expired(channel:Channel,http:Int,code:String,authenticated:Boolean):Boolean =
-        authenticated&&(http==401||when(channel){Channel.ZTO->code.uppercase(Locale.ROOT) in setOf("S208","S209");Channel.YTO->code=="10001";Channel.TAOBAO->code.contains("SESSION_EXPIRED")||code.contains("NO_LOGIN")})
+        authenticated&&(http==401||when(channel){Channel.ZTO->code.uppercase(Locale.ROOT) in setOf("S208","S209");Channel.YTO->code=="10001";Channel.TAOBAO->code.contains("SESSION_EXPIRED")||code.contains("NO_LOGIN")
+            Channel.SF -> code == "121"
+            Channel.FC -> false
+            Channel.PDD -> code in setOf("40001","43025")
+            Channel.MI -> code == "10001002"
+            Channel.HW -> code in setOf("200001","200002","200003")
+        })
     fun window(previous:List<Parcel>?,fullAt:Long,now:Long,force:Boolean):Int =
         if(!force&&previous!=null&&fullAt>0&&now-fullAt in 0L until 86400000L&&previous.all{it.signed})30 else 180
-    fun merge(previous:List<Parcel>,fresh:List<Parcel>,full:Boolean):List<Parcel> =
-        if(full)fresh else fresh+previous.filter{p->fresh.none{it.id==p.id}}
+    fun merge(previous:List<Parcel>,fresh:List<Parcel>,full:Boolean):List<Parcel> {
+        if(full) return fresh
+        val ids=fresh.mapTo(hashSetOf()){it.id}
+        return fresh+previous.filterNot{it.id in ids}
+    }
+    fun traceChannels(no:String, orderId:String, preferred:Set<Channel>, active:Set<Channel>):List<Channel> {
+        val channels=mutableListOf<Channel>()
+        if(waybillPattern.matches(no) && (no.startsWith("SF",true) || Channel.SF in preferred)) channels.add(Channel.SF)
+        for(ch in listOf(Channel.PDD,Channel.MI,Channel.HW))
+            if(orderId.startsWith(ch.name.lowercase()+":") && ch in preferred) channels.add(ch)
+        if(no.isNotBlank()) {
+            val providers=listOf(Channel.TAOBAO,Channel.YTO,Channel.ZTO)
+            val matched=providers.filter { it in preferred && it in active }
+            channels.addAll(if(matched.isEmpty()) providers else matched)
+        }
+        return channels.filter { it in active }
+    }
+
+    fun arrivals(old:List<Parcel>, fresh:List<Parcel>):List<Parcel> {
+        val previous=old.filterNot { it.sent }.associateBy { it.id }
+        val orders=old.filter { !it.sent && it.orderId.isNotBlank() }.associateBy { it.orderId }
+        return fresh.filter { p ->
+            val before=previous[p.id] ?: orders[p.orderId]
+            !p.sent && p.arrived && (before?.arrived!=true || (p.pickup.isNotBlank() && before.pickup!=p.pickup))
+        }
+    }
     fun normalized(value:String)=value.trim().uppercase(Locale.ROOT)
     fun numbers(values:List<String>)=values.map{it.trim()}.filter{it.isNotEmpty()&&!it.contains('\n')&&!it.contains('\r')}.distinctBy(::normalized)
     fun codes(values:List<String>,parcels:List<Parcel>):List<String> {
