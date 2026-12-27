@@ -136,7 +136,7 @@ private fun ParcelApp(){
         accounts=ids;states=checks;snapshot=cache
     }
     fun refresh(only:Channel?=null,full:Boolean=false,manual:Boolean=false){
-        if(busy || accounts.isEmpty()) return
+        if(busy || (!manual && accounts.isEmpty())) return
         busy=true;error=""
         scope.launch{
             try{
@@ -192,7 +192,7 @@ private fun ParcelApp(){
     }
     carrierLogin?.let{ch->
         val site=WebSite.forChannel(ch)
-        if(site!=null) WebAccountLogin(site,onCancel={closeLogin()},onDone={closeLogin(ch)})
+        if(site!=null && ch!=Channel.ZTO) WebAccountLogin(site,onCancel={closeLogin()},onDone={closeLogin(ch)})
         else CarrierLoginScreen(ch,onCancel={closeLogin()},onDone={closeLogin(ch)})
         return
     }
@@ -211,7 +211,8 @@ private fun ParcelApp(){
     if(queryOpen){
         QueryScreen(initialQuery,snapshot?.recent.orEmpty(),onBack={queryOpen=false;states=ParcelRepository.states(c)},onQuery={no->
             val result=ParcelRepository.manual(c,no);snapshot=result.first;result.second
-        },onClear={scope.launch{snapshot=ParcelRepository.update(c){it.copy(recent=emptyList())}}})
+        },onClear={scope.launch{snapshot=ParcelRepository.update(c){it.copy(recent=emptyList())}}},
+            onRemove={number->scope.launch{snapshot=ParcelRepository.update(c){it.copy(recent=it.recent-number)}}})
         return
     }
     selected?.let{p->DetailScreen(p,onBack={selected=null;states=ParcelRepository.states(c)});return}
@@ -234,13 +235,16 @@ private fun ParcelApp(){
         confirmLogout?.let{ch->AlertDialog(
             onDismissRequest={confirmLogout=null},
             title={Text("退出"+ch.label+"登录？")},
-            text={Text("将停止此渠道同步并清理其本地缓存。其他渠道保持登录。")},
+            text={Text("将停止此渠道同步并清理其缓存。手动输入的运单号和最近查询会保留，其他渠道保持登录。")},
             dismissButton={TextButton(onClick={confirmLogout=null}){Text("取消")}},
             confirmButton={TextButton(onClick={
-                confirmLogout=null;busy=true
-                scope.launch{
-                    try{
-                        ParcelRepository.logout(c,ch);restore();error=""
+                confirmLogout = null
+                busy = true
+                scope.launch {
+                    try {
+                        ParcelRepository.logout(c,ch)
+                        restore()
+                        error = ""
                         if(accounts.isEmpty()){ParcelNotifications.setEnabled(c,false);background=false}
                     } catch(e:CancellationException){throw e}
                     catch(e:Exception){error=message(e)}
@@ -311,18 +315,20 @@ private fun ParcelApp(){
             }
             if(error.isNotBlank()) Row(Modifier.fillMaxWidth().padding(horizontal=16.dp),verticalAlignment=Alignment.CenterVertically){
                 Text(error,Modifier.weight(1f),maxLines=2,overflow=TextOverflow.Ellipsis,color=MaterialTheme.colorScheme.error,style=MaterialTheme.typography.bodySmall)
+                if(loggedIn) TextButton(onClick={refresh(manual=tab==Tab.MANUAL)},enabled=!busy){Text("重试")}
                 TextButton(onClick={error=""}){Text("关闭")}
             }
             PullToRefreshBox(isRefreshing=pulling,onRefresh={
-                if(!busy && loggedIn){
+                if(!busy && (loggedIn || tab==Tab.MANUAL)){
                     pulling=true
                     refresh(manual=tab==Tab.MANUAL)
                 }
             },modifier=Modifier.weight(1f)){
                 LazyColumn(Modifier.fillMaxSize(),state=listState,contentPadding=PaddingValues(12.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
+                    if(tab==Tab.READY && !choosing) item(key="pickup-apps"){OfficialPickupApps()}
                     if(loggedIn && (tab==Tab.ACTIVE || tab==Tab.ALL) && filters.isEmpty() && search.isBlank())
                         item(key="overview"){ParcelOverview(view){tab=it}}
-                    if(!loggedIn) item{
+                    if(!loggedIn && tab!=Tab.MANUAL) item{
                         Card(Modifier.fillMaxWidth()){
                             Column(Modifier.padding(20.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
                                 Text("连接账号，查看包裹",style=MaterialTheme.typography.titleMedium)
@@ -332,7 +338,10 @@ private fun ParcelApp(){
                         }
                     }
                     if(tab==Tab.MANUAL){
-                        item{OutlinedButton(onClick={openQuery()},modifier=Modifier.fillMaxWidth()){Text("添加手动查件")}}
+                        item{Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                            OutlinedButton(onClick={openQuery()},modifier=Modifier.weight(1f)){Text("添加手动查件")}
+                            if(view.manual.isNotEmpty())TextButton(enabled=!busy,onClick={refresh(manual=true)}){Text("刷新记录")}
+                        }}
                         items(view.manual,key={"manual:"+it.mailNo},contentType={"manual"}){m->
                             Card(onClick={if(choosing)toggle(m.mailNo) else openQuery(m)},modifier=Modifier.fillMaxWidth()){
                                 Row(Modifier.padding(12.dp),verticalAlignment=Alignment.CenterVertically){
@@ -340,9 +349,20 @@ private fun ParcelApp(){
                                     Column(Modifier.weight(1f)){
                                         Text(m.mailNo,fontFamily=FontFamily.Monospace)
                                         Meta(m.trace.company+" "+m.trace.status)
-                                        Text(m.trace.nodes.firstOrNull()?.text.orEmpty(),maxLines=2,overflow=TextOverflow.Ellipsis)
+                                        Text(m.trace.nodes.firstOrNull()?.text ?: "刷新后查看当前轨迹",maxLines=2,overflow=TextOverflow.Ellipsis)
                                     }
-                                    if(!choosing) TextButton(onClick={removeManual(m.mailNo)}){Text("删除")}
+                                    if(!choosing) Box {
+                                        var open by remember{mutableStateOf(false)}
+                                        TextButton(onClick={open=true}){Text("更多")}
+                                        DropdownMenu(expanded=open,onDismissRequest={open=false}){
+                                            val fields=listOf("运单号" to m.mailNo,"快递公司" to m.trace.company,
+                                                "物流信息" to m.trace.nodes.firstOrNull()?.text.orEmpty())
+                                            for((name,value) in fields) if(value.isNotBlank())
+                                                DropdownMenuItem(text={Text("复制"+name)},onClick={open=false;copy(c,value)})
+                                            DropdownMenuItem(text={Text("多选运单号")},onClick={open=false;choosing=true;toggle(m.mailNo)})
+                                            DropdownMenuItem(text={Text("删除记录")},onClick={open=false;removeManual(m.mailNo)})
+                                        }
+                                    }
                                 }
                             }
                         }

@@ -16,6 +16,13 @@ import kotlinx.coroutines.CancellationException
 object ParcelNotifications {
     private const val CHANNEL="parcel_arrival"
     fun enabled(c:Context)=c.getSharedPreferences("settings",Context.MODE_PRIVATE).getBoolean("background",false)
+    fun preview(c:Context)=c.getSharedPreferences("settings",Context.MODE_PRIVATE).getBoolean("arrival-preview",false)
+    fun setPreview(c:Context,on:Boolean){
+        c.getSharedPreferences("settings",Context.MODE_PRIVATE).edit().putBoolean("arrival-preview",on).apply()
+    }
+    internal fun description(p:Parcel) = listOf(p.company,p.title,
+        if(p.pickup.isEmpty()) "取件码请查看短信或驿站通知" else "取件码 "+p.pickup,
+        p.station).filter(String::isNotBlank).joinToString(" · ")
     fun setEnabled(c:Context,enabled:Boolean){
         c.getSharedPreferences("settings",Context.MODE_PRIVATE).edit().putBoolean("background",enabled).apply()
         val wm=WorkManager.getInstance(c)
@@ -27,15 +34,20 @@ object ParcelNotifications {
     fun notifyArrivals(c:Context,old:List<Parcel>,fresh:List<Parcel>){
         if(!enabled(c)) return
         if(Build.VERSION.SDK_INT>=33 && c.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED) return
-        val count=AccountPolicy.arrivals(old,fresh).size
+        val arrivals=AccountPolicy.arrivals(old,fresh)
+        val count=arrivals.size
         if(count==0) return
         val manager=c.getSystemService(NotificationManager::class.java)?:return
         manager.createNotificationChannel(NotificationChannel(CHANNEL,"包裹到站",NotificationManager.IMPORTANCE_DEFAULT))
         val open=PendingIntent.getActivity(c,0,Intent(c,MainActivity::class.java),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val n=NotificationCompat.Builder(c,CHANNEL).setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle("包裹到站").setContentText("有 "+count+" 件包裹到站或取件信息更新")
-            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setContentIntent(open).setAutoCancel(true).build()
-        manager.notify(101,n)
+        fun notification()=NotificationCompat.Builder(c,CHANNEL).setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle("包裹到站").setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setContentIntent(open).setAutoCancel(true)
+        if (preview(c)) for (p in arrivals) {
+            val text=description(p)
+            manager.notify("arrival",p.id.hashCode(),notification().setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text)).build())
+        } else manager.notify(101,notification().setContentText("有 "+count+" 件包裹到站或取件信息更新").build())
     }
 }
 class RefreshWorker(c:Context,p:WorkerParameters):CoroutineWorker(c,p) {

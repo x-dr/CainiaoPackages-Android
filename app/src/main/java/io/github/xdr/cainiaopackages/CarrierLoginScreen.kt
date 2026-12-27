@@ -42,6 +42,12 @@ fun CarrierLoginScreen(channel:Channel,onCancel:()->Unit,onDone:()->Unit){
     var smsPhone by remember(channel){mutableStateOf("")}
     var busy by remember(channel){mutableStateOf(false)}
     var error by remember(channel){mutableStateOf("")}
+    var website by remember(channel){mutableStateOf(false)}
+    if (website && channel==Channel.ZTO) {
+        BackHandler { website=false }
+        WebAccountLogin(WebSite.ZTO,onCancel={website=false},onDone=onDone)
+        return
+    }
     var countdown by remember(channel){mutableIntStateOf(0)}
     fun failure(e:Exception)=when(e){is ApiFailure,is CarrierSessionRequired->e.message.orEmpty();else->"请求失败，请检查网络后重试"}
     suspend fun loadCaptcha(){
@@ -65,13 +71,22 @@ fun CarrierLoginScreen(channel:Channel,onCancel:()->Unit,onDone:()->Unit){
                 Button(onClick={
                     busy=true;error=""
                     scope.launch{
-                        try{checkNotNull(client).passwordLogin(phone,password);password="";onDone()}
+                        try{
+                            checkNotNull(client).passwordLogin(phone,password)
+                            password=""
+                            if (WebAccounts.id(context,channel)!=null) WebAccounts.logout(context,channel)
+                            onDone()
+                        }
                         catch(e:CancellationException){throw e}
                         catch(e:Exception){error=failure(e)}
                         finally{busy=false}
                     }
                 },enabled=!busy&&phone.length==11&&password.isNotBlank(),modifier=Modifier.fillMaxWidth()){Text(if(busy)"登录中…" else "登录中通")}
-                Text("如官方要求额外验证，请在中通官方渠道完成；本客户端不绕过验证码。",style=MaterialTheme.typography.bodySmall)
+                HorizontalDivider()
+                OutlinedButton(onClick={password="";website=true},enabled=!busy,modifier=Modifier.fillMaxWidth()){
+                    Text("中通官网短信登录")
+                }
+                Meta("短信登录和滑块验证均在中通官网完成。")
             }else{
                 if(channel==Channel.YTO){
                     val bitmap=remember(captcha){captcha?.bytes?.let{BitmapFactory.decodeByteArray(it,0,it.size)}?.asImageBitmap()}

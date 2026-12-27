@@ -63,7 +63,7 @@ internal fun ParcelTabs(view: ParcelList, tab: Tab, channel: Channel?, counts: M
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun QueryScreen(initial: ManualParcel?, recent: List<String>, onBack:()->Unit,
-                                     onQuery:suspend(String)->Trace,onClear:()->Unit) {
+                                     onQuery:suspend(String)->Trace,onClear:()->Unit,onRemove:(String)->Unit) {
     val c=LocalContext.current
     val scope=rememberCoroutineScope()
     var no by remember { mutableStateOf(initial?.mailNo.orEmpty()) }
@@ -97,7 +97,8 @@ internal fun ParcelTabs(view: ParcelList, tab: Tab, channel: Channel?, counts: M
                 Button(onClick=::run,enabled=!busy,modifier=Modifier.fillMaxWidth()) {
                     Text(if(busy) "查询中…" else if(trace==null) "查询" else "刷新轨迹")
                 }
-                Meta("查到轨迹后自动保存到「手动」。清空最近查询不会删除已保存的运单。")
+                Meta("手动输入的单号和最近查询保存在本机，退出账号后仍保留。清空最近查询不会删除「手动」运单。")
+                Meta("未连接菜鸟或没有轨迹时，可通过中通、圆通公开查件。京东和顺丰运单优先使用对应账号。")
             }
             if (error.isNotBlank()) item { Text(error,color=MaterialTheme.colorScheme.error) }
             trace?.let { value ->
@@ -118,8 +119,30 @@ internal fun ParcelTabs(view: ParcelList, tab: Tab, channel: Channel?, counts: M
                 Row(verticalAlignment=Alignment.CenterVertically) {
                     TextButton(enabled=!busy,onClick={change(number);run()},modifier=Modifier.weight(1f)){Text(number)}
                     TextButton(onClick={copy(c,number)}){Text("复制")}
+                    TextButton(enabled=!busy,onClick={onRemove(number)}){Text("删除")}
                 }
             }
+        }
+    }
+}
+
+@Composable internal fun OfficialPickupApps() {
+    val context = LocalContext.current
+    var notice by remember { mutableStateOf("") }
+    fun launch(app:String, name:String) {
+        val intent = context.packageManager.getLaunchIntentForPackage(app)
+        notice = if (intent!=null && runCatching { context.startActivity(intent) }.isSuccess) ""
+            else "无法打开"+name+"，请确认已安装官方 App。"
+    }
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(horizontal=16.dp,vertical=12.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {
+            Text("取件身份码",style=MaterialTheme.typography.titleSmall)
+            Meta("请打开对应 App 后，在官方取件页面出示身份码。此处仅打开 App 首页。")
+            Row(horizontalArrangement=Arrangement.spacedBy(12.dp)) {
+                OutlinedButton(onClick={launch("com.cainiao.wireless","菜鸟")}) { Text("打开菜鸟") }
+                OutlinedButton(onClick={launch("com.jingdong.app.mall","京东")}) { Text("打开京东") }
+            }
+            if (notice.isNotBlank()) Text(notice,style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.error)
         }
     }
 }

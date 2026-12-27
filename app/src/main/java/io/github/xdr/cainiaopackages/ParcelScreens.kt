@@ -189,19 +189,20 @@ internal fun PickupCard(p:Parcel, enabled:Boolean=true){
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable internal fun DetailScreen(p:Parcel,onBack:()->Unit){
+@Composable internal fun DetailScreen(original:Parcel,onBack:()->Unit){
     val c=LocalContext.current
-    var trace by remember(p.id){mutableStateOf<Trace?>(null)}
-    var error by remember(p.id){mutableStateOf("")}
-    var loading by remember(p.id){mutableStateOf(true)}
-    var retry by remember(p.id){mutableIntStateOf(0)}
-    LaunchedEffect(p.id,retry){
+    var trace by remember(original.id){mutableStateOf<Trace?>(null)}
+    var error by remember(original.id){mutableStateOf("")}
+    var loading by remember(original.id){mutableStateOf(true)}
+    var retry by remember(original.id){mutableIntStateOf(0)}
+    LaunchedEffect(original.id,retry){
         loading=true;error=""
-        try{trace=ParcelRepository.trace(c,p.mailNo,p.channels,force=retry>0,orderId=p.orderId)}
+        try{trace=ParcelRepository.trace(c,original.mailNo,original.channels,force=retry>0,orderId=original.orderId)}
         catch(e:CancellationException){throw e}
         catch(e:Exception){error=message(e)}
         finally{loading=false}
     }
+    val p=trace?.shipment?.enrich(original) ?: original
     val deliveryFields=setOf("收件地址","驿站","驿站地址","驿站电话","快递员电话","驿站营业")
     val headerFields=setOf("运单号","状态","商品","快递公司","取件码","线路")
     Scaffold(containerColor=MaterialTheme.colorScheme.background,topBar={TopAppBar(title={Text("包裹详情")},navigationIcon={TextButton(onClick=onBack){Text("返回")}})}){padding->
@@ -230,11 +231,13 @@ internal fun PickupCard(p:Parcel, enabled:Boolean=true){
                 }
             }
             trace?.detail?.let{detail->item{FieldCard("顺丰运单详情",detail.fields()){copy(c,it)}}}
-            item{Text("物流轨迹",style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.SemiBold)}
+            item{Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                Text("物流轨迹",style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.SemiBold,modifier=Modifier.weight(1f))
+                TextButton(enabled=!loading,onClick={retry++}){Text("刷新轨迹")}
+            }}
             if(loading) item{Row(Modifier.padding(8.dp),horizontalArrangement=Arrangement.spacedBy(10.dp),verticalAlignment=Alignment.CenterVertically){CircularProgressIndicator(Modifier.size(20.dp));Meta("正在获取物流轨迹…")}}
             if(error.isNotBlank()) item{
                 Text(error,color=MaterialTheme.colorScheme.error)
-                TextButton(onClick={retry++}){Text("重新加载")}
             }
             if(!loading&&error.isBlank()&&trace?.nodes.orEmpty().isEmpty()) item{Meta("暂无物流轨迹")}
             if(trace?.nodes.orEmpty().isNotEmpty()) item{TraceTimeline(trace?.nodes.orEmpty()){copy(c,it)}}
@@ -259,7 +262,7 @@ internal fun PickupCard(p:Parcel, enabled:Boolean=true){
             val c=LocalContext.current.applicationContext
             for(ch in Channel.entries.sortedByDescending{it in accounts}){
                 val connected=ch in accounts
-                val name=ch.title
+                val name=if(ch==Channel.JD) "京东" else ch.title
                 val color=when(ch){
                     Channel.TAOBAO -> Color(0xFFE86D21)
                     Channel.JD -> Color(0xFFC81E1E)
@@ -280,10 +283,11 @@ internal fun PickupCard(p:Parcel, enabled:Boolean=true){
                                 Text(name,style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.SemiBold)
                                 Meta(when(ch){
                                     Channel.TAOBAO -> "淘宝账号 · 菜鸟包裹"
-                                    Channel.JD -> "快递收件 · 轨迹 · 取件码"
+                                    Channel.JD -> "京东快递 · 商城订单 · 取件码"
                                     Channel.FC -> "待取件 · 取件码 · 格口"
                                     Channel.SF -> "收件 · 轨迹 · 运单详情"
-                                    Channel.ZTO,Channel.YTO -> "独立账号 · 收件 · 寄件"
+                                    Channel.ZTO -> "密码或官网短信 · 收件 · 寄件"
+                                    Channel.YTO -> "独立账号 · 收件 · 寄件"
                                     else -> "商城订单 · 物流轨迹"
                                 })
                                 lastSync[ch]?.takeIf{it>0}?.let{Meta("上次同步 "+java.text.SimpleDateFormat("MM-dd HH:mm",Locale.CHINA).format(java.util.Date(it)))}
@@ -298,6 +302,12 @@ internal fun PickupCard(p:Parcel, enabled:Boolean=true){
                             if(connected)OutlinedButton(onClick={onLogout(ch)},enabled=!busy){Text("退出",color=MaterialTheme.colorScheme.error)}
                         }
                         if(connected&&states[ch]!=AccountState.EXPIRED){
+                            if(ch==Channel.JD && !WebAccounts.hasOrders(c,WebAccounts.id(c,ch))){
+                                TextButton(enabled=!busy,onClick={
+                                    WebAccounts.enableOrders(c)
+                                    onRefresh(ch,false)
+                                }){Text("开启京东商城订单同步（最多 30 单）")}
+                            }
                             TextButton(onClick={onRefresh(ch,false)},enabled=!busy){Text("仅同步"+ch.label)}
                         }
                     }
@@ -312,6 +322,16 @@ internal fun PickupCard(p:Parcel, enabled:Boolean=true){
                             Meta("系统调度约每 30 分钟，不能保证准时。")
                         }
                         Switch(checked=background,onCheckedChange=onBackground,enabled=!busy)
+                    }
+                    if (background) {
+                        var preview by remember { mutableStateOf(ParcelNotifications.preview(c)) }
+                        Row(verticalAlignment=Alignment.CenterVertically){
+                            Column(Modifier.weight(1f)){
+                                Text("通知显示取件详情",style=MaterialTheme.typography.titleSmall)
+                                Meta("通知可能展示商品、取件码和驿站，请留意锁屏设置。")
+                            }
+                            Switch(checked=preview,onCheckedChange={preview=it;ParcelNotifications.setPreview(c,it)})
+                        }
                     }
                     HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant)
                     if(updated>0)Meta("最近同步："+java.text.SimpleDateFormat("MM月dd日 HH:mm",Locale.CHINA).format(java.util.Date(updated)))

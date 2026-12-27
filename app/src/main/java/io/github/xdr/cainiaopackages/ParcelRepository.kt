@@ -30,6 +30,16 @@ data class Snapshot(val account:String,val parcels:List<Parcel> = emptyList(),
         if(meta==null || meta.account!=account) return this
         return copy(manual=meta.manual,archived=meta.archived,notes=meta.notes,recent=meta.recent)
     }
+    // The user-entered list belongs to this installation. Never carry private trace data
+    // (addresses, pickup codes or courier details) into a different account combination.
+    internal fun manualIndex() = Snapshot("local-manual",manual=manual.map{it.copy(trace=Trace())},recent=recent)
+    internal fun restoreManual(index: Snapshot?): Snapshot {
+        if(index?.account!="local-manual") return this
+        val details=manual.associateBy { AccountPolicy.normalized(it.mailNo) }
+        return copy(manual=index.manual.map{ entry ->
+            details[AccountPolicy.normalized(entry.mailNo)]?.takeIf{it.updated==entry.updated} ?: entry.copy(trace=Trace())
+        },recent=index.recent)
+    }
 }
 
 object ParcelRepository {
@@ -40,6 +50,7 @@ object ParcelRepository {
     private fun legacy(c:Context)=AtomicFile(File(c.noBackupFilesDir,"packages.json"))
     private fun rawFile(c:Context,ch:Channel)=AtomicFile(File(c.noBackupFilesDir,"packages-"+ch.name+".json"))
     private fun metaFile(c:Context)=AtomicFile(File(c.noBackupFilesDir,"packages-meta.json"))
+    private fun manualFile(c:Context)=AtomicFile(File(c.noBackupFilesDir,"manual-index.json"))
     fun accounts(c:Context):Map<Channel,String> = buildMap{
         MtopClient.accountKey()?.let{put(Channel.TAOBAO,it)}
         for(ch in listOf(Channel.ZTO,Channel.YTO,Channel.FC))CarrierCredentials.load(c,ch)?.id?.let{put(ch,it)}
@@ -60,7 +71,6 @@ object ParcelRepository {
         keys[ch]?.let { raw(c,ch,it) }?.let { ch to it }
     }.toMap().toMutableMap()
     private fun aggregate(c:Context,keys:Map<Channel,String>,sources:Map<Channel,Snapshot> = sources(c,keys)):Snapshot?{
-        if(keys.isEmpty())return null
         val key=scope(keys)
         val raw=Channel.entries.mapNotNull { sources[it] }
         val merged=Snapshot(key,ParcelMerger.merge(raw.flatMap{it.parcels}),updated=raw.maxOfOrNull{it.updated}?:0,
@@ -72,7 +82,7 @@ object ParcelRepository {
             ?:if(keys.size==1&&keys.containsKey(Channel.TAOBAO)) {
                 read(legacy(c))?.takeIf{it.account==keys[Channel.TAOBAO]}?.copy(account=list.account)
             } else null
-        return list.applyMetadata(meta)
+        return list.applyMetadata(meta).restoreManual(read(manualFile(c)))
     }
     suspend fun cached(c:Context):Snapshot?=gate.withLock { aggregate(c,accounts(c)) }
     fun states(c:Context):Map<Channel,AccountState>{
@@ -85,24 +95,32 @@ object ParcelRepository {
     fun canSync(c:Context)=accounts(c).any{(ch,id)->SessionLedger.state(c,ch,id)!=AccountState.EXPIRED}
     private suspend fun web(c:Context,ch:Channel,id:String):WebParcelClient {
         val site = checkNotNull(WebSite.forChannel(ch))
-        return WebParcelClient(site,WebAccounts.cookies(id)) {
+        return WebParcelClient(site,WebAccounts.cookies(id),ch==Channel.JD && WebAccounts.hasOrders(c,id)) {
             WebAccounts.id(c,ch)==id && SessionLedger.state(c,ch,id)!=AccountState.EXPIRED
         }
     }
 
-    private data class Result(val channel:Channel,val id:String,val fresh:List<Parcel>?,val full:Boolean,val error:Exception?)
+    private suspend fun carrier(c: Context,ch: Channel,id: String): CarrierClient {
+        if (ch!=Channel.ZTO || WebAccounts.id(c,ch)!=id) return CarrierClient(c,ch)
+        return CarrierClient(c,ch,WebAccounts.cookies(id),id)
+    }
+
+    private data class Result(val channel:Channel,val id:String,val fresh:List<Parcel>?,val full:Boolean,val error:Exception?,
+                              val warning:String="")
     private suspend fun fetch(c:Context,ch:Channel,id:String,old:Snapshot?,force:Boolean):Result {
         val days=if(ch==Channel.ZTO)AccountPolicy.window(old?.parcels,old?.fullAt?:0,System.currentTimeMillis(),force) else 180
         return try {
+            var warning = ""
             val fresh=withTimeoutOrNull(90_000L) {
                 when(ch) {
                     Channel.TAOBAO -> MtopClient.packages(c)
-                    Channel.ZTO,Channel.YTO -> CarrierClient(c,ch).parcels(days)
+                    Channel.JD -> web(c,ch,id).jd.sync(old?.parcels.orEmpty()).let { warning=it.warning;it.rows }
+                    Channel.ZTO,Channel.YTO -> carrier(c,ch,id).parcels(days)
                     Channel.FC -> LockerClient(c).parcels()
                     else -> web(c,ch,id).parcels()
                 }
             } ?: throw ApiFailure("渠道同步超时")
-            Result(ch,id,fresh,days==180,null)
+            Result(ch,id,fresh,days==180,null,warning)
         } catch(e:CancellationException) { throw e }
         catch(e:Exception) { Result(ch,id,null,false,e) }
     }
@@ -146,7 +164,8 @@ object ParcelRepository {
                     val next = Snapshot(id,parcels=merged,updated=now,fullAt=if(result.full) now else old?.fullAt?:0)
                     save(rawFile(c,ch),next)
                     sources[ch] = next
-                    SessionLedger.record(c,ch,id,AccountState.VERIFIED)
+                    if(result.warning.isNotBlank()) warnings.add(result.warning)
+                    SessionLedger.record(c,ch,id,if(result.warning.isBlank()) AccountState.VERIFIED else AccountState.PARTIAL)
                     val after = aggregate(c,keys,sources) ?: throw SessionRequired()
                     if(old!=null) ParcelNotifications.notifyArrivals(c,current.parcels,after.parcels)
                     current = after
@@ -174,7 +193,9 @@ object ParcelRepository {
         val keys=accounts(c)
         val active=keys.filter { (ch,id) -> SessionLedger.state(c,ch,id)!=AccountState.EXPIRED }.keys
         val number=AccountPolicy.normalized(no)
-        val channels=AccountPolicy.traceChannels(number,orderId,preferred,active,keys.keys)
+        val manual=preferred.isEmpty() && orderId.isEmpty()
+        val channels=if(manual) AccountPolicy.manualChannels(number,active,keys.keys)
+            else AccountPolicy.traceChannels(number,orderId,preferred,active,keys.keys)
         if(channels.isEmpty()) {
             if(Channel.JD in preferred && Channel.JD !in active) throw CarrierSessionRequired(Channel.JD)
             if(active.isEmpty()) throw SessionRequired()
@@ -182,50 +203,66 @@ object ParcelRepository {
         }
         var last:Exception?=null
         var fallback:Trace?=null
-        for(ch in channels) {
-            val id=keys.getValue(ch)
-            val key=ch.name+":"+id+":"+number+":"+orderId
+        val queue = java.util.ArrayDeque(channels)
+        while(queue.isNotEmpty()) {
+            val ch=queue.removeFirst()
+            val lookup=if(ch==Channel.SF && number.isEmpty()) fallback?.shipment?.mailNo.orEmpty() else number
+            val public=manual && (ch==Channel.ZTO || ch==Channel.YTO)
+            val id=if(public) "public" else keys.getValue(ch)
+            val key=ch.name+":"+id+":"+lookup+":"+orderId+":"+(Channel.JD in preferred)
             try {
                 val cached=if(force) null else synchronized(traces) {
                     traces[key]?.takeIf { System.currentTimeMillis()-it.time in 0L until 300000L }?.trace
                 }
                 val result=cached ?: when(ch) {
                     Channel.TAOBAO -> MtopClient.trace(c,number)
-                    Channel.ZTO,Channel.YTO -> CarrierClient(c,ch).trace(number)
-                    Channel.JD -> web(c,ch,id).jdTrace(number)
-                    Channel.SF -> web(c,ch,id).sfTrace(number)
+                    Channel.ZTO,Channel.YTO -> if(public) CarrierClient(c,ch).trace(number,publicOnly=true)
+                        else carrier(c,ch,id).trace(number)
+                    Channel.JD -> web(c,ch,id).jd.detail(number,orderId,Channel.JD in preferred)
+                    Channel.SF -> web(c,ch,id).sfTrace(lookup)
                     Channel.PDD,Channel.MI,Channel.HW -> {
                         val shipment=web(c,ch,id).shipment(orderId)
-                        Trace(shipment.company,nodes=shipment.nodes)
+                        Trace(shipment.company,nodes=shipment.nodes,shipment=shipment.copy(nodes=emptyList()))
                     }
                     Channel.FC -> continue
                 }
                 if(accounts(c)!=keys) throw SessionRequired()
-                if(cached==null && (result.nodes.isNotEmpty() || result.detail!=null))
+                if(cached==null && (result.nodes.isNotEmpty() || result.detail!=null || result.shipment!=null))
                     synchronized(traces){traces[key]=TraceEntry(result,System.currentTimeMillis())}
-                if(result.nodes.isNotEmpty()) return@withContext result.copy(detail=result.detail ?: fallback?.detail)
-                if(fallback==null || result.detail!=null) fallback=result
+                if(result.nodes.isNotEmpty()) return@withContext result.copy(detail=result.detail ?: fallback?.detail,
+                    shipment=result.shipment ?: fallback?.shipment)
+                val resolved=result.shipment?.mailNo.orEmpty()
+                if (ch==Channel.JD && number.isEmpty() && Channel.SF in active && resolved.startsWith("SF") &&
+                    waybillPattern.matches(resolved) && Channel.SF !in channels) queue.addFirst(Channel.SF)
+                if(fallback==null || result.detail!=null || result.shipment!=null) fallback=result.copy(
+                    detail=result.detail ?: fallback?.detail,shipment=result.shipment ?: fallback?.shipment)
             } catch(e:CancellationException) { throw e }
             catch(e:Exception) {
                 if(accounts(c)!=keys) throw SessionRequired()
-                if(e is CarrierSessionRequired || e is SessionRequired) SessionLedger.record(c,ch,id,AccountState.EXPIRED)
+                if(!public && (e is CarrierSessionRequired || e is SessionRequired)) SessionLedger.record(c,ch,id,AccountState.EXPIRED)
                 last=e
             }
         }
         fallback ?: throw(last ?: ApiFailure("暂无物流轨迹"))
     }
 
-    private fun saveMeta(c:Context,s:Snapshot) = save(metaFile(c),s.copy(parcels=emptyList()))
+    private fun saveMeta(c:Context,s:Snapshot) {
+        save(metaFile(c),s.copy(parcels=emptyList()))
+        save(manualFile(c),s.manualIndex())
+    }
     suspend fun manual(c:Context,no:String):Pair<Snapshot,Trace> = withContext(Dispatchers.IO) {
         val keys=accounts(c)
-        if(keys.isEmpty()) throw SessionRequired()
-        val trace=trace(c,no,force=true)
+        val fetched=trace(c,no,force=true)
         gate.withLock {
             if(accounts(c)!=keys) throw SessionRequired()
             val old=aggregate(c,keys) ?: throw SessionRequired()
+            val known=old.parcels.firstOrNull{it.mailNo.equals(no,true)}
+            val last=old.manual.firstOrNull{it.mailNo.equals(no,true)}?.trace
+            val trace=fetched.copy(company=first(fetched.company,known?.company.orEmpty(),last?.company.orEmpty()),
+                status=first(fetched.status,known?.label.orEmpty(),last?.status.orEmpty()))
             val manual=if(trace.nodes.isEmpty()) old.manual else
                 listOf(ManualParcel(no,trace,System.currentTimeMillis()))+old.manual.filterNot { it.mailNo.equals(no,true) }
-            val updated=old.copy(manual=manual,recent=AccountPolicy.numbers(listOf(no)+old.recent).take(20))
+            val updated=old.copy(manual=manual,recent=AccountPolicy.numbers(listOf(no)+old.recent).take(10))
             saveMeta(c,updated)
             updated to trace
         }
@@ -263,6 +300,12 @@ object ParcelRepository {
         }
     }
     suspend fun logout(c:Context,ch:Channel)=gate.withLock{
+        if(!manualFile(c).baseFile.exists()) {
+            withContext(Dispatchers.IO) {
+                val index=aggregate(c,accounts(c))?.manualIndex()
+                if(index!=null)save(manualFile(c),index)
+            }
+        }
         if(ch==Channel.TAOBAO){
             withContext(Dispatchers.Main){
                 suspendCancellableCoroutine<Unit>{continuation->
@@ -271,7 +314,10 @@ object ParcelRepository {
                 CookieManager.getInstance().flush()
                 android.webkit.WebStorage.getInstance().deleteAllData()
             }
-        }else if(WebSite.forChannel(ch)!=null) WebAccounts.logout(c,ch) else CarrierCredentials.clear(c,ch)
+        }else {
+            if(WebSite.forChannel(ch)!=null) WebAccounts.logout(c,ch)
+            if(ch in setOf(Channel.ZTO,Channel.YTO,Channel.FC)) CarrierCredentials.clear(c,ch)
+        }
         SessionLedger.reset(c,ch)
         synchronized(traces){traces.clear()}
         withContext(Dispatchers.IO){

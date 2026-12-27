@@ -66,7 +66,8 @@ data class Parcel(
     ).filter { it.second.isNotBlank() }
 }
 @Serializable data class TraceNode(val time: String, val text: String)
-@Serializable data class Trace(val company: String = "", val status: String = "", val nodes: List<TraceNode> = emptyList(), val detail: SfDetail? = null)
+@Serializable data class Trace(val company: String = "", val status: String = "", val nodes: List<TraceNode> = emptyList(),
+    val detail: SfDetail? = null, val shipment: Shipment? = null)
 @Serializable data class ManualParcel(val mailNo:String,val trace:Trace,val updated:Long)
 
 internal fun JSONObject.str(vararg keys:String):String = keys.firstNotNullOfOrNull { key ->

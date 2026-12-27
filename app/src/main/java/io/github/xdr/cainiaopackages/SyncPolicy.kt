@@ -3,7 +3,7 @@ package io.github.xdr.cainiaopackages
 import android.content.Context
 import java.util.Locale
 
-enum class AccountState(val label:String){SAVED("待验证"),VERIFIED("同步成功"),EXPIRED("登录过期"),FAILED("同步失败"),NOT_LOGGED_IN("未登录")}
+enum class AccountState(val label:String){SAVED("待验证"),VERIFIED("同步成功"),PARTIAL("部分更新"),EXPIRED("登录过期"),FAILED("同步失败"),NOT_LOGGED_IN("未登录")}
 object AccountPolicy {
     fun state(identity:String?,storedIdentity:String?,storedState:AccountState?):AccountState =
         if(identity==null)AccountState.NOT_LOGGED_IN else if(identity==storedIdentity&&storedState!=null)storedState else AccountState.SAVED
@@ -36,7 +36,8 @@ object AccountPolicy {
             })
         }
         val channels=mutableListOf<Channel>()
-        if(Channel.JD in active && jdWaybill) channels.add(Channel.JD)
+        val jdOrder = Channel.JD in preferred && JdOrders.numericId(orderId) != null
+        if(Channel.JD in active && (jdWaybill || jdOrder)) channels.add(Channel.JD)
         if(waybillPattern.matches(no) && (no.startsWith("SF",true) || Channel.SF in preferred)) channels.add(Channel.SF)
         for(ch in listOf(Channel.PDD,Channel.MI,Channel.HW))
             if(orderId.startsWith(ch.name.lowercase()+":") && ch in preferred) channels.add(ch)
@@ -50,6 +51,18 @@ object AccountPolicy {
         return channels.filter { it in active }
     }
 
+    fun manualChannels(no:String, active:Set<Channel>, linked:Set<Channel>):List<Channel> {
+        if(JdExpress.traceNumber(no)!=null) return traceChannels(no,"",emptySet(),active,linked)
+        val channels=mutableListOf<Channel>()
+        val sf=no.startsWith("SF",true) && waybillPattern.matches(no)
+        if(sf && Channel.SF in active) channels.add(Channel.SF)
+        if(Channel.TAOBAO in active) channels.add(Channel.TAOBAO)
+        if(!sf) {
+            if(no.startsWith("YT",true)) channels.addAll(listOf(Channel.YTO,Channel.ZTO))
+            else channels.addAll(listOf(Channel.ZTO,Channel.YTO))
+        }
+        return channels
+    }
     fun arrivals(old:List<Parcel>, fresh:List<Parcel>):List<Parcel> {
         val previous=old.filterNot { it.sent }.associateBy { it.id }
         val orders=old.filter { !it.sent && it.orderId.isNotBlank() }.associateBy { it.orderId }
