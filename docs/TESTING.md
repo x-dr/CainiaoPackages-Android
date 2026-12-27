@@ -99,3 +99,9 @@ Android 版本号 1.55.3，versionCode 9。对照上游 `e83f5fd`，所有单元
 - 待使用本人账号在真机逐项验证：拼多多粘贴 Cookie 与网页双模式切换及重启恢复、中通官网短信提取 `OFFICIAL_TOKEN` 并查询收件、小米商城过期触发 SSO 自动续期、华为商城 `200917` 自动刷新 CSRF 与完整详情、京东商城完整表单参数同步与反查顺丰明细、圆通图形码点击换图与错误保留、详情页快捷拨号与地图定位跳转、9 渠道筛选条与深浅色/大字号滚动表现。
 - 本次构建为 Debug 签名包，未执行正式 Release 签名、真机覆盖升级及 GitHub Releases 发布；正式发布仍须通过真机 P0 门禁与 `acceptance_verified` 签名验收流程。
 
+### 京东 WebView 登录修复验证
+
+- 根因：Android 系统 `WebView` 默认自动附带 `X-Requested-With: io.github.xdr.cainiaopackages`，经 `trade.m.jd.com` 跳往 `plogin.m.jd.com/user/login.action` 时会被京东网关重定向至 `noticeWarning.html`。已改为直接进入官方 `/login/login` 入口、兜底重写主框架 `/user/login.action` 跳转，并为 `WebAccountLogin` 统一设置 `MOBILE_BROWSER_UA`。
+- 本地验证：`gradle --no-daemon --max-workers=3 :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --continue`（通过临时镜像 init script）成功；**70 项单元测试全部通过（0 失败、0 跳过）**，新增 `JdExpressTest.jdLoginEntryAndActionRewriteAvoidWebViewBlock`；Lint **0 错误、0 警告**；`apksigner verify` 通过 v2 调试签名校验，Debug APK SHA-256：`9386fb5afb7ae6321ba1cc289f454c8241976fed6b8911b3ecc046e91673a855`。
+- 待真机验证与阻塞项：当前云端环境无 Android 真机，完整京东交互登录（短信/密码、滑块验证、跳回 `trade.m.jd.com` 订单页及点击「登录完成」验证 `lop-proxy.jd.com` / `api.m.jd.com`）仍待真机实测确认。
+

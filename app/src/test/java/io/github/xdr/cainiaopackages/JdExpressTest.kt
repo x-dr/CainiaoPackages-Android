@@ -95,6 +95,35 @@ class JdExpressTest {
         assertFalse(Channel.JD in AccountPolicy.traceChannels("SFTEST0001","",emptySet(),active))
     }
 
+    @Test fun jdLoginEntryAndActionRewriteAvoidWebViewBlock() {
+        assertTrue(WebSite.JD.login.startsWith("https://plogin.m.jd.com/login/login?"))
+        assertTrue(WebSite.JD.login.contains("appid=300"))
+        assertTrue(WebSite.JD.login.contains("returnurl=https%3A%2F%2Ftrade.m.jd.com%2Forder%2Forderlist_jdm.shtml"))
+        assertTrue(WebSite.JD.allows(WebSite.JD.login))
+        assertNull(WebSite.JD.rewriteLoginNavigation(WebSite.JD.login))
+
+        val action = "https://plogin.m.jd.com/user/login.action?appid=300&returnurl=https%3A%2F%2Ftrade.m.jd.com%2Forder%2Forderlist_jdm.shtml"
+        val rewritten = WebSite.JD.rewriteLoginNavigation(action)
+        assertEquals(
+            "https://plogin.m.jd.com/login/login?appid=300&returnurl=https%3A%2F%2Ftrade.m.jd.com%2Forder%2Forderlist_jdm.shtml",
+            rewritten
+        )
+        assertTrue(WebSite.JD.allows(rewritten!!))
+        assertNull(WebSite.JD.rewriteLoginNavigation(rewritten))
+
+        assertEquals(
+            "https://plogin.m.jd.com/login/login?appid=300",
+            WebSite.JD.rewriteLoginNavigation("https://passport.m.jd.com/user/login.action?appid=300")
+        )
+        assertNull(WebSite.JD.rewriteLoginNavigation("https://trade.m.jd.com/order/orderlist_jdm.shtml"))
+        assertNull(WebSite.JD.rewriteLoginNavigation("http://plogin.m.jd.com/user/login.action?appid=300"))
+        assertNull(WebSite.JD.rewriteLoginNavigation("https://plogin.m.jd.com.example.org/user/login.action?appid=300"))
+        assertNull(WebSite.SF.rewriteLoginNavigation(action))
+
+        assertFalse(MOBILE_BROWSER_UA.contains("; wv"))
+        assertFalse(MOBILE_BROWSER_UA.contains("Version/4.0"))
+    }
+
     @Test fun expiredJdManualLookupDoesNotFallBackToOtherAccounts() {
         val others = setOf(Channel.TAOBAO,Channel.YTO,Channel.ZTO)
         val failure = assertThrows(CarrierSessionRequired::class.java) {
