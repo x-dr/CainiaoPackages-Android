@@ -18,11 +18,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -33,11 +28,7 @@ import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -45,24 +36,35 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import coil.compose.AsyncImage
+import androidx.compose.foundation.lazy.rememberLazyListState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.util.Locale
 
 private const val LOGIN_URL="https://h5.m.taobao.com/mlapp/olist.html"
 
+class ParcelApplication : android.app.Application(), coil.ImageLoaderFactory {
+    override fun newImageLoader() = coil.ImageLoader.Builder(this).okHttpClient(parcelHttp).build()
+}
+
 class MainActivity:ComponentActivity(){
     override fun onCreate(savedInstanceState:Bundle?){
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        WebAccounts.cleanup(applicationContext)
         setContent {
             MaterialTheme(colorScheme=if(isSystemInDarkTheme()) darkColorScheme(
-                primary=Color(0xFF9CC8FF), secondary=Color(0xFFAEC7E8)
+                primary=Color(0xFF2DC4BD), onPrimary=Color(0xFF003734), secondary=Color(0xFF34D399),
+                primaryContainer=Color(0xFF0E2920), onPrimaryContainer=Color(0xFF75E6B4),
+                tertiary=Color(0xFFA78BFA), background=Color(0xFF0B0F13), surface=Color(0xFF151B22),
+                surfaceVariant=Color(0xFF1F2730)
             ) else lightColorScheme(
-                primary=Color(0xFF1767C9), secondary=Color(0xFF44617F),
-                background=Color(0xFFF4F6F9), surface=Color(0xFFFCFCFF),
-                surfaceVariant=Color(0xFFE7EDF5)
+                primary=Color(0xFF0A7B77), secondary=Color(0xFF0B7A4B), tertiary=Color(0xFF6D42C7),
+                primaryContainer=Color(0xFFECFDF5), onPrimaryContainer=Color(0xFF075738),
+                background=Color(0xFFF3F6F8), surface=Color.White, surfaceVariant=Color(0xFFEBF0F4)
             )){
                 Surface(Modifier.fillMaxSize()){ParcelApp()}
             }
@@ -75,8 +77,6 @@ internal fun copy(c:Context,value:String){
     if(Build.VERSION.SDK_INT<33) Toast.makeText(c,"已复制",Toast.LENGTH_SHORT).show()
 }
 internal fun message(e:Exception)=when(e){is SessionRequired->e.message.orEmpty();is CarrierSessionRequired->e.message.orEmpty();is ApiFailure->e.message.orEmpty();else->"网络或本地数据异常，请稍后重试"}
-private enum class Tab(val label:String,val channel:Channel?=null){ALL("全部"),TAOBAO("淘宝",Channel.TAOBAO),ZTO("中通",Channel.ZTO),YTO("圆通",Channel.YTO),READY("待取"),TRANSIT("运输"),SIGNED("签收"),FRIEND("亲友"),SENT("寄件"),MANUAL("手动")}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ParcelApp(){
@@ -88,17 +88,22 @@ private fun ParcelApp(){
     var account by remember{mutableStateOf(false)}
     var confirmLogout by remember{mutableStateOf<Channel?>(null)}
     var carrierLogin by remember{mutableStateOf<Channel?>(null)}
+    var initialQuery by remember{mutableStateOf<ManualParcel?>(null)}
     var queryOpen by remember{mutableStateOf(false)}
     var selected by remember{mutableStateOf<Parcel?>(null)}
     var copyParcel by remember{mutableStateOf<Parcel?>(null)}
     var busy by remember{mutableStateOf(false)}
     var error by remember{mutableStateOf("")}
-    var tab by remember{mutableStateOf(Tab.ALL)}
+    var tab by remember{mutableStateOf(Tab.ACTIVE)}
+    var channel by remember{mutableStateOf<Channel?>(null)}
+    val listState=rememberLazyListState()
+    var pulling by remember { mutableStateOf(false) }
+    LaunchedEffect(pulling) { if(pulling) { delay(450); pulling=false } }
     var search by remember{mutableStateOf("")}
     var filters by remember{mutableStateOf<Filters>(emptyMap())}
     var showFilters by remember{mutableStateOf(false)}
-    var accounts by remember{mutableStateOf(ParcelRepository.accounts(c))}
-    var states by remember{mutableStateOf(ParcelRepository.states(c))}
+    var accounts by remember{mutableStateOf<Map<Channel,String>>(emptyMap())}
+    var states by remember{mutableStateOf<Map<Channel,AccountState>>(emptyMap())}
     val prefs=remember{c.getSharedPreferences("settings",Context.MODE_PRIVATE)}
     var compact by remember{mutableStateOf(prefs.getBoolean("compact",false))}
     var stationGrouping by remember{mutableStateOf(prefs.getBoolean("stationGrouping",false))}
@@ -107,75 +112,119 @@ private fun ParcelApp(){
     var noteParcel by remember{mutableStateOf<Parcel?>(null)}
     var noteText by remember{mutableStateOf("")}
     var confirmArchive by remember{mutableStateOf(false)}
+    LaunchedEffect(tab,channel,search,filters){listState.scrollToItem(0)}
     fun toggle(no:String){
+        if(no.isBlank()) return
         val key=AccountPolicy.normalized(no)
         chosen=if(chosen.any{AccountPolicy.normalized(it)==key})chosen.filter{AccountPolicy.normalized(it)!=key}else AccountPolicy.numbers(chosen+no)
     }
     fun stopChoosing(){choosing=false;chosen=emptyList()}
-    LaunchedEffect(accounts){stopChoosing();noteParcel=null}
+    LaunchedEffect(accounts){
+        stopChoosing();noteParcel=null;copyParcel=null;confirmArchive=false
+        if(channel !in accounts) channel=null
+    }
     val loggedIn=accounts.isNotEmpty()
     var background by remember{mutableStateOf(ParcelNotifications.enabled(c))}
     val permission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){ }
-    fun refresh(channel:Channel?=null,full:Boolean=false){
-        if(busy) return
+    suspend fun restore(){
+        val (ids,checks,cache)=withContext(Dispatchers.IO){
+            Triple(ParcelRepository.accounts(c),ParcelRepository.states(c),ParcelRepository.cached(c))
+        }
+        if(accounts!=ids){
+            selected=null;initialQuery=null;filters=emptyMap();search="";showFilters=false
+        }
+        accounts=ids;states=checks;snapshot=cache
+    }
+    fun refresh(only:Channel?=null,full:Boolean=false,manual:Boolean=false){
+        if(busy || accounts.isEmpty()) return
         busy=true;error=""
         scope.launch{
             try{
-                snapshot=ParcelRepository.refresh(c,channel,full){progress->
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main){snapshot=progress;states=ParcelRepository.states(c)}
-                }
-                accounts=ParcelRepository.accounts(c);error=snapshot?.warnings.orEmpty().joinToString("\n")
+                snapshot=if(manual) ParcelRepository.refreshManual(c)
+                    else ParcelRepository.refresh(c,only,full){progress->
+                        val checks=ParcelRepository.states(c)
+                        withContext(Dispatchers.Main){snapshot=progress;states=checks}
+                    }
+                error=snapshot?.warnings.orEmpty().joinToString("\n")
             }
             catch(e:CancellationException){throw e}
-            catch(e:Exception){error=message(e);accounts=ParcelRepository.accounts(c);snapshot=ParcelRepository.cached(c)}
-            finally{busy=false;states=ParcelRepository.states(c)}
+            catch(e:Exception){error=message(e);restore()}
+            finally{
+                states=withContext(Dispatchers.IO){ParcelRepository.states(c)}
+                busy=false;pulling=false
+            }
         }
     }
-    LaunchedEffect(Unit){snapshot=ParcelRepository.cached(c);if(loggedIn) refresh()}
+    fun loginFor(ch:Channel){ if(!busy) { if(ch==Channel.TAOBAO)login=true else carrierLogin=ch } }
+    fun closeLogin(done:Channel?=null){
+        login=false;carrierLogin=null
+        scope.launch {
+            restore()
+            if(done!=null){
+                filters=emptyMap();tab=Tab.ACTIVE;channel=null;search=""
+                if(done in accounts) refresh(done) else error="未检测到登录状态，请在官方网页完成登录"
+            }
+        }
+    }
+    LaunchedEffect(Unit){restore();if(accounts.isNotEmpty())refresh()}
+    val resuming=rememberUpdatedState(!busy && !login && carrierLogin==null && !queryOpen)
     DisposableEffect(activityContext){
         val owner=activityContext as? androidx.lifecycle.LifecycleOwner
+        var paused=false
         val observer=androidx.lifecycle.LifecycleEventObserver{_,event->
-            if(event==androidx.lifecycle.Lifecycle.Event.ON_RESUME&&!busy){
-                accounts=ParcelRepository.accounts(c);states=ParcelRepository.states(c);snapshot=ParcelRepository.cached(c)
+            if(event==androidx.lifecycle.Lifecycle.Event.ON_PAUSE) paused=true
+            if(event==androidx.lifecycle.Lifecycle.Event.ON_RESUME && paused && resuming.value) {
+                paused=false
+                scope.launch { restore() }
             }
         }
         owner?.lifecycle?.addObserver(observer)
         onDispose{owner?.lifecycle?.removeObserver(observer)}
     }
-    BackHandler(login||carrierLogin!=null||queryOpen||selected!=null||account||choosing){when{login->{login=false;accounts=ParcelRepository.accounts(c);snapshot=ParcelRepository.cached(c)};carrierLogin!=null->carrierLogin=null;queryOpen->queryOpen=false;selected!=null->selected=null;account->account=false;choosing->stopChoosing();else->Unit}}
+    BackHandler(login||carrierLogin!=null||queryOpen||selected!=null||account||choosing){
+        when {
+            login || carrierLogin!=null -> closeLogin()
+            queryOpen -> {queryOpen=false;states=ParcelRepository.states(c)}
+            selected!=null -> {selected=null;states=ParcelRepository.states(c)}
+            account -> account=false
+            choosing -> stopChoosing()
+        }
+    }
     carrierLogin?.let{ch->
-        CarrierLoginScreen(ch,onCancel={carrierLogin=null},onDone={
-            carrierLogin=null;accounts=ParcelRepository.accounts(c);snapshot=ParcelRepository.cached(c)
-            filters=emptyMap();tab=Tab.ALL;refresh()
-        });return
+        val site=WebSite.forChannel(ch)
+        if(site!=null) WebAccountLogin(site,onCancel={closeLogin()},onDone={closeLogin(ch)})
+        else CarrierLoginScreen(ch,onCancel={closeLogin()},onDone={closeLogin(ch)})
+        return
     }
     if(login){
-        LoginScreen(onCancel={login=false;accounts=ParcelRepository.accounts(c);states=ParcelRepository.states(c);snapshot=ParcelRepository.cached(c)},onDone={
+        LoginScreen(onCancel={closeLogin()},onDone={
             CookieManager.getInstance().flush()
             SessionLedger.reset(c,Channel.TAOBAO)
-            accounts=ParcelRepository.accounts(c)
-            snapshot=ParcelRepository.cached(c)
-            filters=emptyMap();tab=Tab.ALL;login=false
-            if(Channel.TAOBAO in accounts) refresh() else error="未检测到淘宝登录状态，请在官方网页完成登录"
+            closeLogin(Channel.TAOBAO)
         })
         return
     }
+    fun openQuery(item:ManualParcel?=null){initialQuery=item;queryOpen=true}
+    fun removeManual(no:String){
+        scope.launch{snapshot=ParcelRepository.update(c){it.copy(manual=it.manual.filter{m->m.mailNo!=no})}}
+    }
     if(queryOpen){
-        QueryScreen(snapshot?.manual.orEmpty(),onBack={queryOpen=false;states=ParcelRepository.states(c)},onQuery={no->
+        QueryScreen(initialQuery,snapshot?.recent.orEmpty(),onBack={queryOpen=false;states=ParcelRepository.states(c)},onQuery={no->
             val result=ParcelRepository.manual(c,no);snapshot=result.first;result.second
-        },onRemove={no->scope.launch{snapshot=ParcelRepository.update(c){it.copy(manual=it.manual.filter{m->m.mailNo!=no})}}})
+        },onClear={scope.launch{snapshot=ParcelRepository.update(c){it.copy(recent=emptyList())}}})
         return
     }
     selected?.let{p->DetailScreen(p,onBack={selected=null;states=ParcelRepository.states(c)});return}
     if(account){
         AccountScreen(
             accounts=accounts.keys, states=states, busy=busy, background=background,updated=snapshot?.updated?:0,
+            lastSync=snapshot?.lastSync.orEmpty(),pending=snapshot?.pending.orEmpty(),
             compact=compact, groupStations=stationGrouping,
             onCompact={compact=it;prefs.edit().putBoolean("compact",it).apply()},
             onGroupStations={stationGrouping=it;prefs.edit().putBoolean("stationGrouping",it).apply()},
             onRefresh={channel,full->refresh(channel,full)},
             onBack={account=false},
-            onLogin={ch->if(ch==Channel.TAOBAO)login=true else carrierLogin=ch},
+            onLogin={loginFor(it)},
             onBackground={enabled->
                 background=enabled;ParcelNotifications.setEnabled(c,enabled)
                 if(enabled&&Build.VERSION.SDK_INT>=33) permission.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -191,7 +240,7 @@ private fun ParcelApp(){
                 confirmLogout=null;busy=true
                 scope.launch{
                     try{
-                        ParcelRepository.logout(c,ch);accounts=ParcelRepository.accounts(c);states=ParcelRepository.states(c);snapshot=ParcelRepository.cached(c);filters=emptyMap();error=""
+                        ParcelRepository.logout(c,ch);restore();error=""
                         if(accounts.isEmpty()){ParcelNotifications.setEnabled(c,false);background=false}
                     } catch(e:CancellationException){throw e}
                     catch(e:Exception){error=message(e)}
@@ -203,36 +252,32 @@ private fun ParcelApp(){
         return
     }
     val notes=snapshot?.notes.orEmpty()
-    val all=snapshot?.parcels.orEmpty().filter{!it.signed||(it.id !in snapshot?.archived.orEmpty()&&it.mailNo !in snapshot?.archived.orEmpty())}
-    val searched=all.filter{p->search.isBlank()||(p.searchable+notes[p.id].orEmpty()).any{it.contains(search.trim(),true)}}
-    val filtered=searched.filter(filters::matches)
-    fun forTab(t:Tab):List<Parcel> = when(t){
-        Tab.ALL->filtered.filter{!it.sent}.sortedWith(compareBy<Parcel>{if(it.arrived) 0 else if(!it.signed) 1 else 2}.thenByDescending{it.updated})
-        Tab.TAOBAO,Tab.ZTO,Tab.YTO->filtered.filter{t.channel in it.channels}.sortedByDescending{it.updated}
-        Tab.SENT->filtered.filter{it.sent}.sortedByDescending{it.updated}
-        Tab.READY->filtered.filter{it.arrived&&!it.sent}.sortedByDescending{it.updated}
-        Tab.TRANSIT->filtered.filter{!it.arrived&&!it.signed&&!it.sent}.sortedByDescending{it.updated}
-        Tab.SIGNED->filtered.filter{it.signed&&!it.sent}.sortedByDescending{it.signedAt}
-        Tab.FRIEND->filtered.filter{it.friend&&!it.sent}.sortedByDescending{it.updated}
-        Tab.MANUAL->emptyList()
+    val view=remember(snapshot,search,filters,channel,stationGrouping) {
+        ParcelList(snapshot,search,filters,channel,stationGrouping)
     }
-    val visibleNumbers=AccountPolicy.numbers(if(tab==Tab.MANUAL)snapshot?.manual.orEmpty().map{it.mailNo} else forTab(tab).map{it.mailNo})
-    val selectedKeys=chosen.map(AccountPolicy::normalized).toSet()
+    val groups=remember(view,tab){view.groups(tab)}
+    val counts=remember(view,tab){view.channelCounts(tab)}
+    val visibleNumbers=remember(view,tab,choosing) {
+        if(!choosing) emptyList() else AccountPolicy.numbers(if(tab==Tab.MANUAL) view.manual.map{it.mailNo}
+            else groups.flatMap{it.second}.map{it.mailNo})
+    }
+    val selectedKeys=remember(chosen){chosen.map(AccountPolicy::normalized).toSet()}
+    val visibleKeys=remember(visibleNumbers){visibleNumbers.map(AccountPolicy::normalized).toSet()}
     val allSelected=visibleNumbers.isNotEmpty()&&visibleNumbers.all{AccountPolicy.normalized(it) in selectedKeys}
-    val pickupCodes=AccountPolicy.codes(chosen,snapshot?.parcels.orEmpty())
-    val archivable=AccountPolicy.archived(chosen,snapshot?.parcels.orEmpty())
+    val pickupCodes=if(choosing) AccountPolicy.codes(chosen,snapshot?.parcels.orEmpty()) else emptyList()
+    val archivable=if(choosing) AccountPolicy.archived(chosen,snapshot?.parcels.orEmpty()) else emptySet()
     Scaffold(
-        topBar={TopAppBar(title={Text(if(choosing)"已选 "+chosen.size else "我的快递",fontWeight=FontWeight.Bold)},actions={
+        topBar={TopAppBar(title={Text(if(choosing)"已选 "+chosen.size else "我的快递",fontWeight=FontWeight.Bold,maxLines=1,overflow=TextOverflow.Ellipsis)},
+            navigationIcon={if(!choosing) TextButton(onClick={account=true}){Text(if(states.values.any{it==AccountState.EXPIRED})"账号 !" else "账号")}},
+            actions={
             if(choosing){
                 TextButton(onClick={stopChoosing()}){Text("取消")}
                 TextButton(onClick={
-                    chosen=if(allSelected)chosen.filter{n->visibleNumbers.none{AccountPolicy.normalized(it)==AccountPolicy.normalized(n)}} else AccountPolicy.numbers(chosen+visibleNumbers)
+                    chosen=if(allSelected)chosen.filterNot{AccountPolicy.normalized(it) in visibleKeys} else AccountPolicy.numbers(chosen+visibleNumbers)
                 },enabled=visibleNumbers.isNotEmpty()){Text(if(allSelected)"取消全选" else "全选")}
             }else{
-                TextButton(onClick={account=true},enabled=!busy){Text(if(states.values.any{it==AccountState.EXPIRED})"账号 !" else "账号")}
                 TextButton(onClick={choosing=true}){Text("多选")}
-                TextButton(onClick={queryOpen=true}){Text("查件")}
-                TextButton(onClick={refresh()},enabled=!busy){Text("刷新")}
+                TextButton(onClick={openQuery()}){Text("查件")}
             }
         })},
         bottomBar={
@@ -247,62 +292,67 @@ private fun ParcelApp(){
         }
     ){padding->
         Column(Modifier.fillMaxSize().padding(padding).background(MaterialTheme.colorScheme.background)){
-            OutlinedTextField(search,{search=it},singleLine=true,label={Text("运单号 / 商品 / 店铺 / 收件人")},
+            OutlinedTextField(search,{search=it},singleLine=true,label={Text(if(tab==Tab.MANUAL)"搜索手动运单" else "运单号、商品、驿站或备注")},
                 modifier=Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=4.dp),trailingIcon={
                     TextButton(onClick={showFilters=true},enabled=tab!=Tab.MANUAL){Text("筛选"+if(filters.isEmpty()) "" else " · "+filters.values.sumOf{it.size})}
                 })
-            Surface(
-                modifier=Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=5.dp),
-                shape=RoundedCornerShape(16.dp),color=MaterialTheme.colorScheme.surfaceVariant
-            ){
-                Row(Modifier.padding(4.dp),horizontalArrangement=Arrangement.spacedBy(4.dp)){
-                    listOf(Tab.ALL,Tab.TAOBAO,Tab.ZTO,Tab.YTO).forEach{t->
-                        Surface(
-                            onClick={tab=t},modifier=Modifier.weight(1f).semantics{this.selected=t==tab},
-                            shape=RoundedCornerShape(12.dp),
-                            color=if(t==tab) MaterialTheme.colorScheme.surface else Color.Transparent
-                        ){
-                            Column(Modifier.padding(vertical=8.dp),horizontalAlignment=Alignment.CenterHorizontally){
-                                Text(t.label+if(t.channel?.let{states[it]}==AccountState.EXPIRED)" !" else "",style=MaterialTheme.typography.titleSmall,color=if(t.channel?.let{states[it]}==AccountState.EXPIRED) MaterialTheme.colorScheme.error else if(t==tab) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
-                                Text(forTab(t).size.toString(),style=MaterialTheme.typography.labelSmall)
-                            }
-                        }
-                    }
-                }
-            }
-            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal=16.dp,vertical=2.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                Tab.entries.filter{it!=Tab.ALL&&it.channel==null}.forEach{t->FilterChip(selected=t==tab,onClick={tab=t},label={Text(t.label+" "+if(t==Tab.MANUAL) snapshot?.manual.orEmpty().size else forTab(t).size)})}
+            ParcelTabs(view,tab,channel,counts,accounts.keys,states,
+                onTab={tab=it},onChannel={channel=if(channel==it)null else it},onLogin={loginFor(it)})
+            if(busy){
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                val pending=snapshot?.pending.orEmpty()
+                Text(if(pending.isEmpty()) "正在更新…" else "正在同步 "+pending.joinToString("、"){it.label},
+                    modifier=Modifier.padding(horizontal=16.dp,vertical=4.dp),style=MaterialTheme.typography.labelSmall,
+                    color=MaterialTheme.colorScheme.primary,maxLines=1,overflow=TextOverflow.Ellipsis)
             }
             if(filters.isNotEmpty()&&tab!=Tab.MANUAL) Row(Modifier.fillMaxWidth().padding(horizontal=16.dp),verticalAlignment=Alignment.CenterVertically){
-                Text("已筛选 "+filtered.size+" 件",Modifier.weight(1f),style=MaterialTheme.typography.bodySmall)
+                Text("已筛选 "+view.count(Tab.ALL)+" 件",Modifier.weight(1f),style=MaterialTheme.typography.bodySmall)
                 TextButton(onClick={filters=emptyMap()}){Text("清除筛选")}
             }
             if(error.isNotBlank()) Row(Modifier.fillMaxWidth().padding(horizontal=16.dp),verticalAlignment=Alignment.CenterVertically){
                 Text(error,Modifier.weight(1f),maxLines=2,overflow=TextOverflow.Ellipsis,color=MaterialTheme.colorScheme.error,style=MaterialTheme.typography.bodySmall)
                 TextButton(onClick={error=""}){Text("关闭")}
             }
-            if(!loggedIn||(tab.channel!=null&&tab.channel !in accounts)) Button(onClick={account=true},modifier=Modifier.padding(horizontal=16.dp,vertical=4.dp),enabled=!busy){Text("管理登录账号")}
-            PullToRefreshBox(isRefreshing=busy,onRefresh={refresh()},modifier=Modifier.weight(1f)){
-                LazyColumn(Modifier.fillMaxSize(),contentPadding=PaddingValues(12.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
+            PullToRefreshBox(isRefreshing=pulling,onRefresh={
+                if(!busy && loggedIn){
+                    pulling=true
+                    refresh(manual=tab==Tab.MANUAL)
+                }
+            },modifier=Modifier.weight(1f)){
+                LazyColumn(Modifier.fillMaxSize(),state=listState,contentPadding=PaddingValues(12.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
+                    if(loggedIn && (tab==Tab.ACTIVE || tab==Tab.ALL) && filters.isEmpty() && search.isBlank())
+                        item(key="overview"){ParcelOverview(view){tab=it}}
+                    if(!loggedIn) item{
+                        Card(Modifier.fillMaxWidth()){
+                            Column(Modifier.padding(20.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
+                                Text("连接账号，查看包裹",style=MaterialTheme.typography.titleMedium)
+                                Meta("按需添加电商或快递账号，在这里查看物流和取件码。")
+                                Button(onClick={account=true}){Text("去连接账号")}
+                            }
+                        }
+                    }
                     if(tab==Tab.MANUAL){
-                        item{OutlinedButton(onClick={queryOpen=true},modifier=Modifier.fillMaxWidth()){Text("添加手动查件")}}
-                        items(snapshot?.manual.orEmpty(),key={it.mailNo}){m->
-                            Card(onClick={if(choosing)toggle(m.mailNo) else queryOpen=true},modifier=Modifier.fillMaxWidth()){
-                                if(choosing) Checkbox(AccountPolicy.normalized(m.mailNo) in selectedKeys,{toggle(m.mailNo)})
-                                Column(Modifier.padding(14.dp)){Text(m.mailNo,fontFamily=FontFamily.Monospace);Text(m.trace.company+" "+m.trace.status);Text(m.trace.nodes.firstOrNull()?.text.orEmpty(),maxLines=2)}
+                        item{OutlinedButton(onClick={openQuery()},modifier=Modifier.fillMaxWidth()){Text("添加手动查件")}}
+                        items(view.manual,key={"manual:"+it.mailNo},contentType={"manual"}){m->
+                            Card(onClick={if(choosing)toggle(m.mailNo) else openQuery(m)},modifier=Modifier.fillMaxWidth()){
+                                Row(Modifier.padding(12.dp),verticalAlignment=Alignment.CenterVertically){
+                                    if(choosing) Checkbox(AccountPolicy.normalized(m.mailNo) in selectedKeys,{toggle(m.mailNo)})
+                                    Column(Modifier.weight(1f)){
+                                        Text(m.mailNo,fontFamily=FontFamily.Monospace)
+                                        Meta(m.trace.company+" "+m.trace.status)
+                                        Text(m.trace.nodes.firstOrNull()?.text.orEmpty(),maxLines=2,overflow=TextOverflow.Ellipsis)
+                                    }
+                                    if(!choosing) TextButton(onClick={removeManual(m.mailNo)}){Text("删除")}
+                                }
                             }
                         }
                     }else{
-                        val visible=forTab(tab)
-                        if(visible.isEmpty()&&!busy) item{Text(if(loggedIn) "暂无匹配包裹，下拉刷新试试" else "登录后同步你的包裹",Modifier.padding(16.dp))}
-                        val ready=visible.filter{!it.sent&&it.arrived}
-                        val pickup=if(stationGrouping)ready.groupBy{it.station.ifBlank{"未识别驿站"}}.toSortedMap().toList() else listOf("待取件" to ready)
-                        val groups=if(tab==Tab.ALL||tab.channel!=null)pickup+listOf("运输中" to visible.filter{!it.sent&&!it.signed&&!it.arrived},"已签收" to visible.filter{!it.sent&&it.signed},"我寄出的" to visible.filter{it.sent})
-                            else if(tab==Tab.READY&&stationGrouping)pickup else listOf("" to visible)
-                        for((label,ps) in groups)if(ps.isNotEmpty()){
+                        if(groups.isEmpty() && loggedIn && !busy) item{Text("暂无匹配包裹，下拉刷新试试",Modifier.padding(16.dp))}
+                        for((label,ps) in groups){
                             if(label.isNotEmpty())item{Text(label+"（"+ps.size+"）",Modifier.padding(start=4.dp),fontWeight=FontWeight.SemiBold)}
-                            items(ps,key={it.id}){p->ParcelCard(p,{if(choosing)toggle(p.mailNo) else selected=p},{if(choosing)toggle(p.mailNo) else copyParcel=p},
-                                compact=compact,note=notes[p.id].orEmpty(),choosing=choosing,checked=AccountPolicy.normalized(p.mailNo) in selectedKeys)}
+                            items(ps,key={it.id},contentType={if(compact && it.signed) "compact" else "parcel"}){p->
+                                ParcelCard(p,{if(choosing)toggle(p.mailNo) else selected=p},{if(choosing)toggle(p.mailNo) else copyParcel=p},
+                                    compact=compact,note=notes[p.id].orEmpty(),choosing=choosing,checked=AccountPolicy.normalized(p.mailNo) in selectedKeys)}
                         }
                         if(tab==Tab.SIGNED&&snapshot?.archived.orEmpty().isNotEmpty()) item{
                             OutlinedButton(onClick={scope.launch{snapshot=ParcelRepository.update(c){it.copy(archived=emptySet())}}}){Text("恢复归档")}
@@ -312,10 +362,10 @@ private fun ParcelApp(){
             }
         }
     }
-    if(showFilters) FilterSheet(searched.filter{tab.channel==null||tab.channel in it.channels},filters,{showFilters=false},{filters=it;if(tab.channel==null) tab=Tab.ALL;showFilters=false})
+    if(showFilters) FilterSheet(view.options,filters,{showFilters=false},{filters=it;tab=Tab.ALL;showFilters=false})
     copyParcel?.let{p->AlertDialog(onDismissRequest={copyParcel=null},title={Text("复制包裹信息")},text={
         Column(Modifier.heightIn(max=400.dp).verticalScroll(rememberScrollState())){
-            TextButton(onClick={choosing=true;chosen=AccountPolicy.numbers(chosen+p.mailNo);copyParcel=null}){Text("多选运单号")}
+            if(p.mailNo.isNotBlank()) TextButton(onClick={choosing=true;chosen=AccountPolicy.numbers(chosen+p.mailNo);copyParcel=null}){Text("多选运单号")}
             TextButton(onClick={noteText=notes[p.id].orEmpty();noteParcel=p;copyParcel=null}){Text("编辑备注")}
             p.fields().forEach{(label,value)->TextButton(onClick={copy(c,value);copyParcel=null}){Text("复制"+label)}}
             TextButton(onClick={copy(c,p.fields().joinToString("\n"){it.first+"："+it.second});copyParcel=null}){Text("复制包裹摘要")}
@@ -338,38 +388,6 @@ private fun ParcelApp(){
         }){Text("归档")}},dismissButton={TextButton(onClick={confirmArchive=false}){Text("取消")}})
 }
 
-@OptIn(ExperimentalMaterial3Api::class,ExperimentalFoundationApi::class)
-@Composable private fun QueryScreen(history:List<ManualParcel>,onBack:()->Unit,onQuery:suspend(String)->Trace,onRemove:(String)->Unit){
-    val c=LocalContext.current;val scope=rememberCoroutineScope()
-    var no by remember{mutableStateOf("")};var trace by remember{mutableStateOf<Trace?>(null)}
-    var error by remember{mutableStateOf("")};var busy by remember{mutableStateOf(false)}
-    fun run(){
-        val value=no.trim().uppercase(Locale.ROOT)
-        if(value.isBlank()||busy)return
-        if(!value.matches(Regex("[A-Z0-9-]{4,64}"))){error="请输入有效运单号";return}
-        busy=true;error="";trace=null
-        scope.launch{try{trace=onQuery(value)}catch(e:CancellationException){throw e}catch(e:Exception){error=message(e)}finally{busy=false}}
-    }
-    Scaffold(topBar={TopAppBar(title={Text("快递查询")},navigationIcon={TextButton(onClick=onBack){Text("返回")}})}){padding->
-        LazyColumn(Modifier.padding(padding).fillMaxSize(),contentPadding=PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
-            item{
-                OutlinedTextField(no,{no=it},singleLine=true,label={Text("运单号")},modifier=Modifier.fillMaxWidth())
-                Button(onClick={run()},enabled=!busy,modifier=Modifier.fillMaxWidth()){Text(if(busy) "查询中…" else "查询")}
-            }
-            if(error.isNotBlank())item{Text(error,color=MaterialTheme.colorScheme.error)}
-            trace?.let{t->
-                item{Text(t.company+" "+t.status,style=MaterialTheme.typography.titleMedium);if(t.nodes.isEmpty()) Meta("暂无轨迹")}
-                if(t.nodes.isNotEmpty()) item{TraceTimeline(t.nodes){copy(c,it)}}
-            }
-            item{Text("查询历史",style=MaterialTheme.typography.titleMedium)}
-            items(history,key={it.mailNo}){m->Row(verticalAlignment=Alignment.CenterVertically){
-                TextButton(onClick={no=m.mailNo;trace=m.trace;error=""},modifier=Modifier.weight(1f)){Text(m.mailNo)}
-                TextButton(onClick={copy(c,m.mailNo)}){Text("复制")}
-                TextButton(onClick={onRemove(m.mailNo)}){Text("删除")}
-            }}
-        }
-    }
-}
 @OptIn(ExperimentalMaterial3Api::class,ExperimentalLayoutApi::class)
 @Composable private fun FilterSheet(parcels:List<Parcel>,initial:Filters,onDismiss:()->Unit,onApply:(Filters)->Unit){
     var draft by remember{mutableStateOf(initial)}

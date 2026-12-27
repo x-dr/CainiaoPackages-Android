@@ -1,6 +1,6 @@
 # Android 架构
 
-单 app 模块 Kotlin + Compose Material 3；ParcelParser / FilterGroup 纯业务模块；OkHttp 只读 MTOP；CookieManager 共享官方 WebView 登录态，禁止跨域重定向、日志输出与 TLS 降级；Kotlin Serialization 原子 JSON 缓存通过账号哈希隔离；WorkManager 和原生 RemoteViews；Coil 商品图片（限可信 HTTPS 域）。不使用服务器或 Google Play Services。
+单 app 模块 Kotlin + Compose Material 3；ParcelParser / FilterGroup 纯业务模块；OkHttp 只读 MTOP；CookieManager 共享官方 WebView 登录态，禁止跨域重定向、日志输出与 TLS 降级；Kotlin Serialization 原子 JSON 缓存通过账号哈希隔离；WorkManager 后台刷新与通知；Coil 商品图片（限可信 HTTPS 域）。不使用服务器或 Google Play Services。
 
 采用兼容性优先的 Kotlin 2.2.21、AGP 8.13.2、Gradle 8.13、SDK 36、JDK 17。applicationId 为 io.github.xdr.cainiaopackages。
 
@@ -21,3 +21,11 @@
 - 5 分钟轨迹缓存；多选换行复制单号/取件码、批量归档、账号组合隔离备注、紧凑已签收行、按驿站分组；Coil 缓存和 220 px 缩略图。
 - 登录重新授权会生成新的 Android 账号身份；旧身份的缓存不会混入新会话。没有新增第三方依赖。
 - 测试与 Lint 独立于 APK 编译步骤；真实接口、真机和正式签名验收待确认，发布仍须原有 acceptance_verified 门禁。历史小组件记录不代表本版本仍支持。
+
+## v1.55 渠道与刷新
+
+- `WebSite` 限定四个新增网页登录渠道的 HTTPS 域名。AndroidX WebKit 1.14.0 提供独立配置文件，每次登录创建新的临时配置文件，验证列表成功后才保存其随机标识。取消和退出清理该配置文件，淘宝保留默认配置文件。设备缺少多配置文件支持时提示更新。丰巢复用 Android Keystore 加密存储，短信挑战只在登录页存活。
+- `WebParcelClient` 限制每个平台的查询主机，禁自动跳转。顺丰分三页、每页 20 单，未签收件分批获取轨迹。三家商城最多读取三页，拼多多最多补查 5 个活跃订单，小米和华为各 6 个。网页内嵌数据只解析 JSON。遇登录过期停止该账号同步。
+- `ParcelMerger` 保持分渠道原始缓存不变，按收寄方向、运单号和带平台前缀的订单号关联。不同运单不会因共用订单号而合并。无运单号的丰巢柜件仅在取件码唯一对应待取件时补全。签收清除取件码。订单号不参与运单号批量复制。
+- `RefreshCoordinator` 按账号组合、渠道和全量标志复用进行中的请求。原调用取消时，仍在等待的调用可接续刷新。每个渠道成功后更新内存中的来源数据，生成一次列表供进度和通知共用。账号身份变化时丢弃旧结果，单渠道失败保留其缓存。
+- `ParcelList` 分别计算按当前渠道统计的分类数、按当前分类统计的渠道数。手动记录单独刷新，不受高级筛选影响，沿用 Android 的账号组合隔离。轨迹缓存键包含账号、渠道、运单号和订单号。

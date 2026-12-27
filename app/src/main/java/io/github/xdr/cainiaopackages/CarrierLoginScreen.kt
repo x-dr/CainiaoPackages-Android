@@ -31,7 +31,8 @@ private fun phoneDigits(raw:String):String {
 @Composable
 fun CarrierLoginScreen(channel:Channel,onCancel:()->Unit,onDone:()->Unit){
     val context=LocalContext.current.applicationContext
-    val client=remember(channel){CarrierClient(context,channel)}
+    val client=remember(channel){if(channel==Channel.FC) null else CarrierClient(context,channel)}
+    val locker=remember(channel){if(channel==Channel.FC) LockerClient(context) else null}
     val scope=rememberCoroutineScope()
     var phone by remember(channel){mutableStateOf(CarrierCredentials.load(context,channel)?.phone.orEmpty())}
     var password by remember(channel){mutableStateOf("")}
@@ -45,7 +46,7 @@ fun CarrierLoginScreen(channel:Channel,onCancel:()->Unit,onDone:()->Unit){
     fun failure(e:Exception)=when(e){is ApiFailure,is CarrierSessionRequired->e.message.orEmpty();else->"请求失败，请检查网络后重试"}
     suspend fun loadCaptcha(){
         captcha=null;imageCode=""
-        try{captcha=client.captcha()}
+        try{captcha=checkNotNull(client).captcha()}
         catch(e:CancellationException){throw e}
         catch(e:Exception){error=failure(e)}
     }
@@ -64,7 +65,7 @@ fun CarrierLoginScreen(channel:Channel,onCancel:()->Unit,onDone:()->Unit){
                 Button(onClick={
                     busy=true;error=""
                     scope.launch{
-                        try{client.passwordLogin(phone,password);password="";onDone()}
+                        try{checkNotNull(client).passwordLogin(phone,password);password="";onDone()}
                         catch(e:CancellationException){throw e}
                         catch(e:Exception){error=failure(e)}
                         finally{busy=false}
@@ -72,23 +73,28 @@ fun CarrierLoginScreen(channel:Channel,onCancel:()->Unit,onDone:()->Unit){
                 },enabled=!busy&&phone.length==11&&password.isNotBlank(),modifier=Modifier.fillMaxWidth()){Text(if(busy)"登录中…" else "登录中通")}
                 Text("如官方要求额外验证，请在中通官方渠道完成；本客户端不绕过验证码。",style=MaterialTheme.typography.bodySmall)
             }else{
-                val bitmap=remember(captcha){captcha?.bytes?.let{BitmapFactory.decodeByteArray(it,0,it.size)}?.asImageBitmap()}
-                Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                    OutlinedTextField(imageCode,{imageCode=it.filterNot(Char::isWhitespace).take(4)},label={Text("图形验证码")},
-                        singleLine=true,enabled=!busy,modifier=Modifier.weight(1f))
-                    if(bitmap!=null)Image(bitmap,"图形验证码",Modifier.width(100.dp).height(48.dp))
+                if(channel==Channel.YTO){
+                    val bitmap=remember(captcha){captcha?.bytes?.let{BitmapFactory.decodeByteArray(it,0,it.size)}?.asImageBitmap()}
+                    Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                        OutlinedTextField(imageCode,{imageCode=it.filterNot(Char::isWhitespace).take(4)},label={Text("图形验证码")},
+                            singleLine=true,enabled=!busy,modifier=Modifier.weight(1f))
+                        if(bitmap!=null)Image(bitmap,"图形验证码",Modifier.width(100.dp).height(48.dp))
+                    }
+                    TextButton(onClick={busy=true;error="";scope.launch{try{loadCaptcha()}finally{busy=false}}},enabled=!busy){Text("换一张验证码")}
                 }
-                TextButton(onClick={busy=true;error="";scope.launch{try{loadCaptcha()}finally{busy=false}}},enabled=!busy){Text("换一张验证码")}
                 OutlinedButton(onClick={
-                    val key=captcha?.key?:return@OutlinedButton
                     busy=true;error=""
                     scope.launch{
-                        try{client.sendSms(phone,imageCode,key);smsPhone=phone;countdown=60}
+                        try{
+                            if(locker!=null) locker.sendSms(phone)
+                            else checkNotNull(client).sendSms(phone,imageCode,checkNotNull(captcha).key)
+                            smsPhone=phone;countdown=60
+                        }
                         catch(e:CancellationException){throw e}
-                        catch(e:Exception){error=failure(e);loadCaptcha()}
+                        catch(e:Exception){error=failure(e);if(channel==Channel.YTO)loadCaptcha()}
                         finally{busy=false}
                     }
-                },enabled=!busy&&countdown==0&&phone.length==11&&imageCode.length==4&&captcha!=null,modifier=Modifier.fillMaxWidth()){
+                },enabled=!busy&&countdown==0&&phone.length==11&&(locker!=null || (imageCode.length==4&&captcha!=null)),modifier=Modifier.fillMaxWidth()){
                     Text(if(countdown>0)"${countdown} 秒后重发" else "发送短信验证码")
                 }
                 if(smsPhone==phone&&smsPhone.isNotBlank())Text("短信已发送，请输入验证码。",style=MaterialTheme.typography.bodySmall)
@@ -97,12 +103,15 @@ fun CarrierLoginScreen(channel:Channel,onCancel:()->Unit,onDone:()->Unit){
                 Button(onClick={
                     busy=true;error=""
                     scope.launch{
-                        try{client.smsLogin(phone,smsCode);smsCode="";onDone()}
+                        try{
+                            if(locker!=null) locker.login(phone,smsCode) else checkNotNull(client).smsLogin(phone,smsCode)
+                            smsCode="";onDone()
+                        }
                         catch(e:CancellationException){throw e}
                         catch(e:Exception){error=failure(e)}
                         finally{busy=false}
                     }
-                },enabled=!busy&&phone.length==11&&smsPhone==phone&&smsCode.isNotBlank(),modifier=Modifier.fillMaxWidth()){Text(if(busy)"处理中…" else "登录圆通")}
+                },enabled=!busy&&phone.length==11&&smsPhone==phone&&smsCode.isNotBlank(),modifier=Modifier.fillMaxWidth()){Text(if(busy)"处理中…" else "登录"+channel.label)}
             }
             if(error.isNotBlank())Text(error,color=MaterialTheme.colorScheme.error)
             Text("密码和验证码不会保存；登录 Token 使用 Android Keystore 加密存储。",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
