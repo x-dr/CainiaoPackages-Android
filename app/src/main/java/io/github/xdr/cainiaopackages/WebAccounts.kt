@@ -33,7 +33,8 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.UUID
 
 internal enum class WebSite(val channel: Channel, val login: String, val api: String, vararg val domains: String) {
-    JD(Channel.JD,"https://trade.m.jd.com/order/orderlist_jdm.shtml?orderType=all&source=m_outer_jx_order",
+    JD(Channel.JD,
+        "https://plogin.m.jd.com/login/login?appid=300&returnurl=https%3A%2F%2Ftrade.m.jd.com%2Forder%2Forderlist_jdm.shtml%3ForderType%3Dall%26source%3Dm_outer_jx_order",
         "lop-proxy.jd.com","jd.com"),
     ZTO(Channel.ZTO,"https://www.zto.com/","hdgateway.zto.com","zto.com"),
     SF(Channel.SF,"https://www.sf-express.com/mobile/cn/sc/login","www.sf-express.com","sf-express.com"),
@@ -46,6 +47,20 @@ internal enum class WebSite(val channel: Channel, val login: String, val api: St
         return parsed.isHttps && parsed.port == 443 && parsed.username.isEmpty() && parsed.password.isEmpty() &&
             domains.any { parsed.host == it || parsed.host.endsWith("."+it) }
     }
+
+    /** Android WebView automatically attaches X-Requested-With:<packageName>, which causes JD's legacy
+     * /user/login.action redirector to bounce to noticeWarning.html; route directly to the official /login/login SPA. */
+    fun rewriteLoginNavigation(url: String): String? {
+        if (this != JD || !allows(url)) return null
+        val parsed = url.toHttpUrlOrNull() ?: return null
+        if (parsed.host !in setOf("plogin.m.jd.com", "passport.m.jd.com") || parsed.encodedPath != "/user/login.action") return null
+        return parsed.newBuilder()
+            .host("plogin.m.jd.com")
+            .encodedPath("/login/login")
+            .build()
+            .toString()
+    }
+
     companion object {
         fun forChannel(ch: Channel) = entries.firstOrNull { it.channel == ch }
     }
@@ -186,11 +201,23 @@ internal fun WebAccountLogin(site: WebSite, onCancel: () -> Unit, onDone: () -> 
                 settings.allowFileAccess = false
                 settings.allowContentAccess = false
                 settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                settings.userAgentString = MOBILE_BROWSER_UA
                 webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                        val blocked = !site.allows(request.url.toString())
-                        if (blocked && request.isForMainFrame) notice = "已阻止非官方登录跳转"
-                        return blocked
+                        val url = request.url.toString()
+                        val blocked = !site.allows(url)
+                        if (blocked) {
+                            if (request.isForMainFrame) notice = "已阻止非官方登录跳转"
+                            return true
+                        }
+                        if (request.isForMainFrame) {
+                            val rewritten = site.rewriteLoginNavigation(url)
+                            if (rewritten != null) {
+                                view.loadUrl(rewritten)
+                                return true
+                            }
+                        }
+                        return false
                     }
                     override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
                         (view.parent as? android.view.ViewGroup)?.removeView(view)
