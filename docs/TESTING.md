@@ -1,6 +1,6 @@
 # 验收
 
-- CI：运行 testDebugUnitTest、lintDebug、assembleDebug；五项虚构模型、解析和组合筛选测试；不代表真实接口已验证。
+- CI：运行 testDebugUnitTest、lintDebug、assembleDebug；使用虚构数据验证模型、解析、筛选和同步；不代表真实接口已验证。
 - P0：安装 APK，官方网页本人登录、退出、重启持久化；合法 HTTPS 目标域 Cookie 可见；实际列表、分页、轨迹及 token 更新成功。遇风控停止，不绕过。
 - P1-P3：空列表、畸形返回、断网保留缓存、签收无取件码、店铺与手机号保留接口原值、搜索和 AND/OR 筛选、复制、归档、手动查询。跨账号缓存不可混用。
 - P4-P5：通知权限拒绝、默认关闭、系统后台调度、首次同步不通知、取件码变化；桌面小组件刷新、退出清理。
@@ -41,7 +41,7 @@
 - `gradle --offline --max-workers=3 :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --continue` 成功。30 项测试全部通过，0 跳过，包含原有 10 项、渠道与缓存 11 项、列表和同步 9 项。覆盖同时刷新、取消后接续、同步期间的本地编辑和账号切换隔离。
 - Lint 报告 0 错误、17 警告。包括依赖更新、KTX 建议、旧版备份配置、网页登录所需的 JavaScript 和 WebView 多配置文件能力检查。运行时在访问独立配置文件前检查 `MULTI_PROFILE`，旧设备的提示流程仍待验证。
 - `apksigner verify --verbose` 通过 APK v2 调试签名检查。`aapt dump badging` 和 `apkanalyzer manifest` 确认包名 `io.github.xdr.cainiaopackages`、版本 1.55 (6)、最低 API 26、目标 API 36，禁用明文传输和备份。交付的 Debug APK 已通过 SHA-256 文件校验。
-- 以上结果来自本地构建。没有运行 GitHub Actions 或正式签名工作流。
+- [PR #2 的 Android CI](https://github.com/x-dr/CainiaoPackages-Android/actions/runs/52066639046) 已通过。未执行正式签名工作流。
 
 ### 待真机验证
 
@@ -50,3 +50,17 @@
 - 对照首页「进行中」「全部」「签收」「寄件」和渠道计数，检查无运单号订单、同单多来源、筛选、跨分类多选、取件码复制、签收归档与恢复。检查大字号、深浅色和长列表快速滚动。
 - 验证手动查询、最近查询清空、手动记录下拉刷新、断网保留旧轨迹和单条删除。检查前后台重复触发、通知权限、首次静默和取件码变化通知。
 - 未连接 Android 真机，未使用真实账号，未执行正式签名或升级验收。正式发布仍须通过 P0 和原有签名验收。
+
+## Android v1.55.1 京东快递
+
+### 本地验证结果
+
+- `gradle --offline --max-workers=3 :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --continue` 成功。41 项单元测试全部通过，0 跳过。Lint 报告 0 错误、17 警告。
+- 新增 11 项京东测试，仅使用虚构数据。覆盖登录域名、有效空列表、异常响应、收件分页上限、重复分页、状态与收件取件码、菜鸟同单合并、子母单和隐藏轨迹、补查失败与取消、过期后手动查询的渠道选择。
+- `apksigner verify --verbose` 通过 APK v2 调试签名检查。与本地 v1.55 调试包的签名证书一致。已用 `aapt` 和 `apkanalyzer` 核对版本 1.55.1 (7)、最低 API 26、目标 API 36、禁用备份与明文传输。交付的 Debug APK 已通过 SHA-256 校验。
+
+### 待真机验证
+
+- 当前环境无 Android 设备，未使用真实京东账号。待检查单独登录京东、取消、重启、过期重登、切换账号、独立退出及缓存隔离。
+- 对照京东官网检查最近最多 60 单收件、分页、子母单轨迹、待自提取件码及签收清码。与菜鸟同时登录后，检查同单合并、渠道和承运商筛选、手动查件、断网恢复与到站通知。
+- 未执行正式签名、覆盖升级和发布验收。正式发布仍需完成 P0 和回归验证。

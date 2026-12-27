@@ -262,6 +262,7 @@ internal fun PickupCard(p:Parcel, enabled:Boolean=true){
                 val name=ch.title
                 val color=when(ch){
                     Channel.TAOBAO -> Color(0xFFE86D21)
+                    Channel.JD -> Color(0xFFC81E1E)
                     Channel.ZTO -> Color(0xFF347BC5)
                     Channel.YTO -> Color(0xFF8661C5)
                     Channel.FC -> Color(0xFF168566)
@@ -279,6 +280,7 @@ internal fun PickupCard(p:Parcel, enabled:Boolean=true){
                                 Text(name,style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.SemiBold)
                                 Meta(when(ch){
                                     Channel.TAOBAO -> "淘宝账号 · 菜鸟包裹"
+                                    Channel.JD -> "快递收件 · 轨迹 · 取件码"
                                     Channel.FC -> "待取件 · 取件码 · 格口"
                                     Channel.SF -> "收件 · 轨迹 · 运单详情"
                                     Channel.ZTO,Channel.YTO -> "独立账号 · 收件 · 寄件"

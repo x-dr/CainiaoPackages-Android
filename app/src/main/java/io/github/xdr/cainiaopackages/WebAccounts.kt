@@ -25,6 +25,8 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.UUID
 
 internal enum class WebSite(val channel: Channel, val login: String, val api: String, vararg val domains: String) {
+    JD(Channel.JD,"https://trade.m.jd.com/order/orderlist_jdm.shtml?orderType=all&source=m_outer_jx_order",
+        "lop-proxy.jd.com","jd.com"),
     SF(Channel.SF,"https://www.sf-express.com/mobile/cn/sc/login","www.sf-express.com","sf-express.com"),
     PDD(Channel.PDD,"https://mobile.yangkeduo.com/orders.html","mobile.yangkeduo.com","yangkeduo.com","pinduoduo.com"),
     MI(Channel.MI,"https://m.mi.com/order/list","m.mi.com","mi.com","xiaomi.com"),
@@ -125,6 +127,7 @@ internal fun WebAccountLogin(site: WebSite, onCancel: () -> Unit, onDone: () -> 
             return@Column
         }
         Meta("请用本人账号登录"+site.channel.title+"官网，看到订单或运单页后点击「登录完成」，授权只读同步。")
+        if (site == WebSite.JD) Meta("登录后仅同步京东快递收件及物流轨迹，最多 60 单。")
         if (site == WebSite.PDD) Meta("网页登录可能使手机上的拼多多 App 退出登录。")
         if (notice.isNotBlank()) Text(notice,color=MaterialTheme.colorScheme.error)
         AndroidView(factory={ c ->

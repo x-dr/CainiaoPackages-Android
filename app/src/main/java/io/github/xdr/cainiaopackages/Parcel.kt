@@ -7,7 +7,7 @@ import java.util.Locale
 
 @Serializable
 enum class Channel(val label: String, val title: String) {
-    TAOBAO("淘宝", "淘宝 / 菜鸟"), ZTO("中通", "中通快递"), YTO("圆通", "圆通速递"),
+    TAOBAO("淘宝", "淘宝 / 菜鸟"), JD("京东", "京东快递"), ZTO("中通", "中通快递"), YTO("圆通", "圆通速递"),
     SF("顺丰", "顺丰速运"), PDD("拼多多", "拼多多"), MI("小米", "小米商城"),
     HW("华为", "华为商城"), FC("丰巢", "丰巢快递柜")
 }
@@ -83,7 +83,7 @@ internal fun first(vararg values:String)=values.firstOrNull{it.isNotBlank()}.orE
 private fun flag(v:Any?):Boolean?=when(v){is Boolean->v;is Number->v.toInt()!=0;is String->when(v.lowercase(Locale.ROOT)){"true","1"->true;"false","0"->false;else->null};else->null}
 
 object ParcelParser {
-    private val sources=mapOf("TMALL" to "天猫","TAOBAO" to "淘宝","XIANYU" to "闲鱼","XIAOHONGSHU" to "小红书","GENERAL_RECEIVER" to "普通收件","STATIONUNTAO" to "末端非淘包裹","GUOGUO_QUERY" to "菜鸟")
+    private val sources=mapOf("TMALL" to "天猫","TAOBAO" to "淘宝","XIANYU" to "闲鱼","XIAOHONGSHU" to "小红书","GENERAL_RECEIVER" to "普通收件","STATIONUNTAO" to "末端非淘包裹","GUOGUO_QUERY" to "菜鸟","JD" to "京东")
     fun parse(p:JSONObject):Parcel? {
         val no=p.str("mailNo","mail_no"); if(no.isBlank()) return null
         val f=obj(p.opt("featureObj")); val s=obj(p.opt("packageStation"))
@@ -122,7 +122,7 @@ object ParcelParser {
         val uri=runCatching{java.net.URI(url)}.getOrNull()?:return ""
         val host=uri.host?.lowercase(Locale.ROOT).orEmpty()
         return if(uri.scheme=="https" && uri.userInfo==null && uri.port in listOf(-1,443) &&
-            listOf("alicdn.com","taobao.com","pddpic.com","mi-img.com","vmallres.com","fcbox.com").any { host==it || host.endsWith("."+it) }) url else ""
+            listOf("alicdn.com","taobao.com","pddpic.com","mi-img.com","vmallres.com","fcbox.com","360buyimg.com","img.jd.com").any { host==it || host.endsWith("."+it) }) url else ""
     }
 }
 enum class FilterGroup(val label:String) {

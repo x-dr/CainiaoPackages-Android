@@ -28,7 +28,16 @@ internal class WebParcelClient(
     private val current: () -> Boolean = { true }
 ) {
     private val ch = site.channel
-    private val origin = site.login.toHttpUrl().newBuilder().encodedPath("/").build().toString().removeSuffix("/")
+    private val origin = if (site == WebSite.JD) "https://logistics-mrd.jd.com" else "https://"+site.login.toHttpUrl().host
+    private val jd by lazy {
+        check(site == WebSite.JD)
+        JdExpressClient { path, payload ->
+            request(path,payload.toString().toRequestBody("application/json;charset=utf-8".toMediaType()))
+        }
+    }
+
+    suspend fun jdTrace(no: String): Trace = jd.trace(no)
+
     private fun invalid(): Nothing = throw ApiFailure(ch.label+"未返回有效数据，请在官网检查登录或验证要求")
 
     private suspend fun request(path: String, body: RequestBody? = null, query: Map<String,String> = emptyMap(),
@@ -44,7 +53,12 @@ internal class WebParcelClient(
         val builder = Request.Builder().url(url).header("Cookie",cookies)
             .header("Referer",if (site == WebSite.SF) "$origin/chn/sc/waybill/list" else "$origin/")
         if (body != null) {
-            builder.post(body).header("Origin",origin).header("X-Requested-With","XMLHttpRequest")
+            builder.post(body).header("Origin",origin)
+            if (site == WebSite.JD) {
+                builder.header("LOP-DN","logistics-mrd.jd.com")
+                    .header("AppParams", """{"appid":158,"ticket_type":"m","biz":"express"}""")
+                    .header("ClientInfo", """{"appName":"c2c","client":"m"}""")
+            } else builder.header("X-Requested-With","XMLHttpRequest")
             if (site == WebSite.HW) {
                 val csrf = cookies.split(';').map { it.trim() }.firstOrNull { it.startsWith("CSRF-TOKEN=") }
                     ?.substringAfter('=')
@@ -153,7 +167,7 @@ internal class WebParcelClient(
                 .put("queryHis",false).put("live",1).put("fromRN",true).put("sortType","DESC")
                 .put("optionalDataForEopRtn",JSONArray().put("shopBaseInfo"))
                 .put("optionalDataList",JSONArray().put("skuCodeTopicDTO")).body())
-            WebSite.SF -> error("顺丰使用运单列表")
+            WebSite.SF, WebSite.JD -> error("快递渠道使用运单列表")
         }
         return StoreParser.orders(ch,data)
     }
@@ -167,7 +181,7 @@ internal class WebParcelClient(
             WebSite.HW -> request("/mcp/v2/order/queryOrderDetail",hwBody().put("orderCode",id).put("live",0)
                 .put("optionalDataList",JSONArray(listOf("orderDetail","orderDelivery","orderShipmentList","orderLogisticsList","orderLogList")))
                 .put("optionalDataForEopRtn",JSONArray(listOf("orderShipmentPackages","shippingTimeMsg"))).body())
-            WebSite.SF -> error("顺丰使用运单号")
+            WebSite.SF, WebSite.JD -> error("快递渠道使用运单号")
         }
         return StoreParser.shipment(ch,json)
     }
@@ -199,10 +213,16 @@ internal class WebParcelClient(
     }
 
     suspend fun verify() {
-        if (site == WebSite.SF) {
-            if (sfPage(1).optJSONArray("data") == null) invalid()
-        } else storePage(1,"")
+        when (site) {
+            WebSite.JD -> jd.verify()
+            WebSite.SF -> if (sfPage(1).optJSONArray("data") == null) invalid()
+            else -> storePage(1,"")
+        }
     }
 
-    suspend fun parcels() = if (site == WebSite.SF) sfParcels() else storeParcels()
+    suspend fun parcels() = when (site) {
+        WebSite.JD -> jd.parcels()
+        WebSite.SF -> sfParcels()
+        else -> storeParcels()
+    }
 }

@@ -174,8 +174,9 @@ object ParcelRepository {
         val keys=accounts(c)
         val active=keys.filter { (ch,id) -> SessionLedger.state(c,ch,id)!=AccountState.EXPIRED }.keys
         val number=AccountPolicy.normalized(no)
-        val channels=AccountPolicy.traceChannels(number,orderId,preferred,active)
+        val channels=AccountPolicy.traceChannels(number,orderId,preferred,active,keys.keys)
         if(channels.isEmpty()) {
+            if(Channel.JD in preferred && Channel.JD !in active) throw CarrierSessionRequired(Channel.JD)
             if(active.isEmpty()) throw SessionRequired()
             return@withContext Trace()
         }
@@ -191,6 +192,7 @@ object ParcelRepository {
                 val result=cached ?: when(ch) {
                     Channel.TAOBAO -> MtopClient.trace(c,number)
                     Channel.ZTO,Channel.YTO -> CarrierClient(c,ch).trace(number)
+                    Channel.JD -> web(c,ch,id).jdTrace(number)
                     Channel.SF -> web(c,ch,id).sfTrace(number)
                     Channel.PDD,Channel.MI,Channel.HW -> {
                         val shipment=web(c,ch,id).shipment(orderId)

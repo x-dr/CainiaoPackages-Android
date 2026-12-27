@@ -9,6 +9,7 @@ object AccountPolicy {
         if(identity==null)AccountState.NOT_LOGGED_IN else if(identity==storedIdentity&&storedState!=null)storedState else AccountState.SAVED
     fun expired(channel:Channel,http:Int,code:String,authenticated:Boolean):Boolean =
         authenticated&&(http==401||when(channel){Channel.ZTO->code.uppercase(Locale.ROOT) in setOf("S208","S209");Channel.YTO->code=="10001";Channel.TAOBAO->code.contains("SESSION_EXPIRED")||code.contains("NO_LOGIN")
+            Channel.JD -> code == "3"
             Channel.SF -> code == "121"
             Channel.FC -> false
             Channel.PDD -> code in setOf("40001","43025")
@@ -22,15 +23,29 @@ object AccountPolicy {
         val ids=fresh.mapTo(hashSetOf()){it.id}
         return fresh+previous.filterNot{it.id in ids}
     }
-    fun traceChannels(no:String, orderId:String, preferred:Set<Channel>, active:Set<Channel>):List<Channel> {
+    fun traceChannels(no:String, orderId:String, preferred:Set<Channel>, active:Set<Channel>,
+                      linked:Set<Channel> = active):List<Channel> {
+        val jdWaybill = JdExpress.traceNumber(no) != null
+        if (jdWaybill && preferred.isEmpty()) {
+            // A manual lookup has no source metadata. Never reroute a saved JD query on expiry.
+            if (Channel.JD in linked && Channel.JD !in active) throw CarrierSessionRequired(Channel.JD)
+            return listOfNotNull(when {
+                Channel.JD in active -> Channel.JD
+                Channel.TAOBAO in active -> Channel.TAOBAO
+                else -> null
+            })
+        }
         val channels=mutableListOf<Channel>()
+        if(Channel.JD in active && jdWaybill) channels.add(Channel.JD)
         if(waybillPattern.matches(no) && (no.startsWith("SF",true) || Channel.SF in preferred)) channels.add(Channel.SF)
         for(ch in listOf(Channel.PDD,Channel.MI,Channel.HW))
             if(orderId.startsWith(ch.name.lowercase()+":") && ch in preferred) channels.add(ch)
         if(no.isNotBlank()) {
             val providers=listOf(Channel.TAOBAO,Channel.YTO,Channel.ZTO)
             val matched=providers.filter { it in preferred && it in active }
-            channels.addAll(if(matched.isEmpty()) providers else matched)
+            // An authenticated JD lookup must not forward the waybill to unrelated providers.
+            val jdScoped = jdWaybill || Channel.JD in preferred
+            channels.addAll(if(matched.isEmpty() && !jdScoped) providers else matched)
         }
         return channels.filter { it in active }
     }
