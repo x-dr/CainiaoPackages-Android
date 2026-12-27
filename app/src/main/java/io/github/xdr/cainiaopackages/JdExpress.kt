@@ -7,6 +7,7 @@ import java.io.IOException
 
 /** JD Express incoming parcels. Mall orders use a separate read-only API. */
 internal object JdExpress {
+    const val LOGO_URL = "https://img.alicdn.com/imgextra/i4/6000000001570/O1CN011NT6Spx0YnDsG2P_!!6000000001570-2-urc.png"
     private val waybill = Regex("""(JD[A-Z0-9]{6,28})(?:-[0-9]+(?:-[0-9]+)*-?)?""")
     private val statuses = mapOf(
         "1" to ("待揽件" to "WAIT_CONSIGN"),
@@ -52,7 +53,7 @@ internal object JdExpress {
         return Parcel(
             mailNo=number, company=Channel.JD.title, status=status, statusCode=code,
             channels=setOf(Channel.JD), source="JD", sourceName="京东", sourceIcon="RECEIVE",
-            title=goods?.str("goodsName").orEmpty(), image=image,
+            title=goods?.str("goodsName").orEmpty(), image=image, logoUrl=LOGO_URL,
             createdAt=CarrierParser.time(info.str("createTime","orderCreateTime")),
             updated=first(end,updated), signedAt=end,
             eta=if (signed || ready || code=="REFUSED") "" else CarrierParser.time(shipment.str("planDeliveryTime","originalPromiseTime")),
@@ -134,8 +135,8 @@ internal class JdExpressClient(private val post: suspend (String, JSONArray) -> 
         for ((index,p) in active.take(5).withIndex()) {
             if (index > 0) delay(300)
             val first = try { trace(p.mailNo).nodes.firstOrNull() }
-            catch (_: IOException) { break }
-            catch (_: ApiFailure) { break }
+            catch (_: IOException) { continue }
+            catch (_: ApiFailure) { continue }
             if (first != null) items[p.id] = items.getValue(p.id).copy(parcel=p.copy(latest=first.text,updated=first.time.ifBlank { p.updated }))
         }
         return items.values.toList()

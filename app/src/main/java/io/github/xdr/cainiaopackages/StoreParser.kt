@@ -29,15 +29,30 @@ internal object StoreParser {
     private val ignored = listOf("取消","关闭","退款","售后","待付","等待付款","待支付","未支付","待分享","待成团","拼团中","待使用")
     private val miIgnored = listOf("处理中","待处理","已提交","审核","定金","订金","尾款","预约","自提","取货")
     private val hwStatus = mapOf("4" to "正在出库","5" to "等待发货","501" to "部分出库","6" to "待收货","601" to "部分发货","7" to "已完成")
-    private val pageMarker = Regex("""window\.rawData\s*=\s*|<script[^>]*id=["']__NEXT_DATA__["'][^>]*>\s*""")
+    private val rawDataMarker = Regex("""window\.rawData\s*=\s*""")
+    private val nextDataMarker = Regex("""<script[^>]*id=["']__NEXT_DATA__["'][^>]*>\s*""")
 
     // Parse embedded JSON as data only. Never evaluate page scripts.
     fun page(html: String): JSONObject? {
-        for (match in pageMarker.findAll(html)) {
-            val data = runCatching { JSONTokener(html.substring(match.range.last+1)).nextValue() }.getOrNull()
+        for (match in rawDataMarker.findAll(html)) {
+            val data = runCatching { JSONTokener(html.substring(match.range.last + 1)).nextValue() }.getOrNull()
             if (data is JSONObject) return data
         }
+        for (match in nextDataMarker.findAll(html)) {
+            val data = runCatching { JSONTokener(html.substring(match.range.last + 1)).nextValue() }.getOrNull()
+            if (data is JSONObject) {
+                val initial = obj(obj(data.opt("props")).opt("pageProps")).optJSONObject("initialState")
+                return if (initial != null && initial.length() > 0) initial else data
+            }
+        }
         return null
+    }
+
+    private fun isNonEmptyValue(v: Any): Boolean = when (v) {
+        is String -> v.trim().let { it.isNotEmpty() && !it.equals("null", true) && it != "[]" && it != "{}" }
+        is JSONArray -> v.length() > 0
+        is JSONObject -> v.length() > 0
+        else -> true
     }
 
     private fun visit(value: Any?, depth: Int = 0, block: (JSONObject) -> Unit) {
@@ -46,16 +61,22 @@ internal object StoreParser {
             is JSONArray -> for (i in 0 until value.length()) visit(value.opt(i),depth+1,block)
             is JSONObject -> {
                 block(value)
-                value.keys().forEach { visit(value.opt(it),depth+1,block) }
+                value.keys().asSequence().toList().sorted().forEach { visit(value.opt(it),depth+1,block) }
             }
         }
     }
     private fun find(root: JSONObject, vararg fields: String): Any? {
         var found: Any? = null
+        var fallback: Any? = null
         visit(root) { node ->
-            if (found == null) found = fields.firstNotNullOfOrNull { key -> node.opt(key)?.takeUnless { it == JSONObject.NULL } }
+            if (found != null) return@visit
+            for (key in fields) {
+                val v = node.opt(key)?.takeUnless { it == JSONObject.NULL } ?: continue
+                if (isNonEmptyValue(v)) { found = v; return@visit }
+                if (fallback == null) fallback = v
+            }
         }
-        return found
+        return found ?: fallback
     }
 
     fun orders(ch: Channel, json: JSONObject): List<JSONObject> {
@@ -100,7 +121,8 @@ internal object StoreParser {
                 if (ignored.any(status::contains) || miIgnored.any(status::contains)) return null
                 products = array(row.opt("product"))
                 photo = products.firstOrNull()?.str("image_url").orEmpty()
-                created = CarrierParser.time(row.str("add_time"))
+                val rawAdd = row.str("add_time")
+                created = CarrierParser.normalizeTime(rawAdd).ifEmpty { CarrierParser.time(rawAdd) }
             }
             Channel.HW -> {
                 if (obj(row.opt("ordBaseExt")).str("cancelFlag") == "1" || row.str("deliveryMode") in setOf("2","6")) return null
@@ -113,8 +135,10 @@ internal object StoreParser {
                 val path = product?.str("photoPath").orEmpty().trim('/')
                 photo = if (file.isBlank()) "" else "https://res.vmallres.com/pimages/" +
                     (if (path.isEmpty()) "" else "$path/") + "428_428_" + file
-                created = CarrierParser.time(row.str("orderDate"))
-                completed = CarrierParser.time(row.str("completeDate"))
+                val rawOrder = row.str("orderDate")
+                val rawDone = row.str("completeDate")
+                created = CarrierParser.normalizeTime(rawOrder).ifEmpty { CarrierParser.time(rawOrder) }
+                completed = CarrierParser.normalizeTime(rawDone).ifEmpty { CarrierParser.time(rawDone) }
             }
             else -> error("仅支持商城订单")
         }
@@ -130,7 +154,7 @@ internal object StoreParser {
         return Parcel(no, orderId=ch.name.lowercase()+":"+id, company=ch.title, title=title, shop=shop,
             image=ParcelParser.safeImage(photo), quantity=products.size, status=status, statusCode=code,
             source=ch.name, sourceName=ch.title, sourceIcon="RECEIVE", channels=setOf(ch),
-            createdAt=created, updated=first(completed,created), signedAt=if (code=="SIGNED") completed else "")
+            createdAt=created, updated=first(completed,created), signedAt=if (code=="SIGNED") first(completed,created) else "")
     }
 
     fun hasStations(json: JSONObject) = find(json,"combine_list") is JSONArray
@@ -152,8 +176,12 @@ internal object StoreParser {
         val nodes = mutableListOf<TraceNode>()
         var no = ""
         var company = ""
-        fun node(time: String, text: String) {
-            if (text.isNotBlank()) nodes.add(TraceNode(CarrierParser.time(time),text))
+        fun node(time: String, text: String, normalize: Boolean = false) {
+            if (text.isNotBlank()) {
+                val stamp = if (normalize) CarrierParser.normalizeTime(time).ifEmpty { CarrierParser.time(time) }
+                    else CarrierParser.time(time)
+                nodes.add(TraceNode(stamp,text))
+            }
         }
         when (ch) {
             Channel.MI -> {
@@ -161,7 +189,7 @@ internal object StoreParser {
                     .firstOrNull { waybillPattern.matches(it.str("express_sn")) } ?: return Shipment()
                 no = delivery.str("express_sn")
                 company = delivery.str("express_name")
-                array(delivery.opt("express_trace")).forEach { node(it.str("time"),it.str("track")) }
+                array(delivery.opt("express_trace")).forEach { node(it.str("time"),it.str("track"),normalize=true) }
             }
             Channel.HW -> {
                 for (key in listOf("orderDetail","orderDetails")) visit(json.opt(key)) { part ->
@@ -170,7 +198,7 @@ internal object StoreParser {
                         no = bill
                         company = part.str("logisticsName","expressName")
                     }
-                    if (part.str("logType") != "1") node(part.str("disposeTimeInfo","disposeDate"),part.str("logDescription","disposeInfo"))
+                    if (part.str("logType") != "1") node(part.str("disposeTimeInfo","disposeDate"),part.str("logDescription","disposeInfo"),normalize=true)
                 }
             }
             Channel.PDD -> {

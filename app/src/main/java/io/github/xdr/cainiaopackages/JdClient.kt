@@ -9,12 +9,21 @@ import java.io.IOException
 internal enum class JdOrderCall(val function: String) {
     LIST("newUserAllOrderList"), TRACK("orderTrackBusiness");
 
-    fun form(body: JSONObject): FormBody = FormBody.Builder()
-        .add("body",body.toString()).add("t",System.currentTimeMillis().toString())
-        .add("client","mSite").add("clientVersion","16.2.50").add("build","30636")
-        .add("loginType","2").add("isBackground","N").add("lang","zh_CN")
-        .add("xAPIClientLanguage","zh_CN").add("xAPIRegion","CN").add("xAPITz","Asia/Shanghai")
-        .add("xAPICurrency","CNY").add("xAPIOSName","android").add("area","0_0_0_0").build()
+    fun form(body: JSONObject, visitor: String = "unknown"): FormBody {
+        val v = visitor.ifBlank { "unknown" }
+        return FormBody.Builder()
+            .add("body", body.toString())
+            .add("t", System.currentTimeMillis().toString())
+            .add("client", "mSite").add("clientVersion", "16.2.50").add("build", "30636")
+            .add("loginType", "2").add("isBackground", "N").add("lang", "zh_CN")
+            .add("networkType", "unknown").add("uemps", "0-0-999")
+            .add("xAPIClientLanguage", "zh_CN").add("xAPIRegion", "CN").add("xAPITz", "Asia/Shanghai")
+            .add("xAPIClientMode", "0").add("xAPICurrency", "CNY").add("xAPIDevice", "1")
+            .add("xAPILockdownMode", "0").add("xAPINeoType", "999").add("xAPIOSName", "android")
+            .add("xAPITaroBizVersion", "2612.08.02").add("openudid", v).add("uuid", v)
+            .add("xAPIUserTags", "0").add("screen", "844*390").add("osVersion", "14")
+            .add("xAPIScval2", "wx").add("area", "0_0_0_0").build()
+    }
 }
 
 internal data class JdSync(val rows: List<Parcel>, val warning: String = "")
@@ -23,11 +32,14 @@ internal class JdClient(
     private val express: JdExpressClient,
     private val mall: (suspend (JdOrderCall, JSONObject) -> JSONObject)?
 ) {
-    private fun orderBody() = JSONObject().put("realLatitude",0).put("realLongitude",0)
-        .put("realArea","0_0_0_0").put("locationAccessEnabled",false).put("from","-100")
-        .put("externalLoginType","1").put("bizType","2").put("appType","3").put("platform",3)
-        .put("tenantCode","jgm").put("bizModelCode","2").put("bizModeClientType","M")
-        .put("appVersion","16.2.50").put("businessVersion","2612.08.02").put("isDegradeToZh","")
+    private fun orderBody() = JSONObject()
+        .put("latitude", "").put("longitude", "").put("sdkToken", "")
+        .put("realLatitude", 0).put("realLongitude", 0)
+        .put("realArea", "0_0_0_0").put("locationAccessEnabled", false).put("from", "-100")
+        .put("externalLoginType", "1").put("bizType", "2").put("appType", "3").put("platform", 3)
+        .put("token", "3852b12f8c4d869b7ed3e2b3c68c9436")
+        .put("tenantCode", "jgm").put("bizModelCode", "2").put("bizModeClientType", "M")
+        .put("appVersion", "16.2.50").put("businessVersion", "2612.08.02").put("isDegradeToZh", "")
 
     private suspend fun orderPage(page: Int): List<JSONObject> {
         val body = orderBody().put("fromType","3").put("page",page.toString()).put("pagesize","10")

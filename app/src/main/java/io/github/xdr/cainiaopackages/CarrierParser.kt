@@ -2,19 +2,62 @@ package io.github.xdr.cainiaopackages
 
 import org.json.JSONObject
 import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.ZoneId
+import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 object CarrierParser {
+    private val shanghai: ZoneId = ZoneId.of("Asia/Shanghai")
+    private val timestampFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.ROOT)
+    private val fullDateRegex = Regex("""(?:(20\d\d)\s*[-/.年]\s*)?(\d{1,2})\s*[-/.月]\s*(\d{1,2})""")
+    private val clockRegex = Regex("""(\d{1,2}):(\d\d)(?::(\d\d))?""")
+
     fun time(raw:String):String {
-        val n=raw.toLongOrNull() ?: return raw
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val n = trimmed.toLongOrNull() ?: return trimmed
         return runCatching {
-            val millis=if(n in 1..99_999_999_999L) n*1000 else n
-            if(millis<=0 || millis>32_503_680_000_000L) "" else
-                DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss",Locale.ROOT)
-                    .withZone(ZoneId.of("Asia/Shanghai")).format(Instant.ofEpochMilli(millis))
+            val millis = if (n in 1..99_999_999_999L) n * 1000 else n
+            if (millis <= 0 || millis > 32_503_680_000_000L) "" else
+                timestampFmt.withZone(shanghai).format(Instant.ofEpochMilli(millis))
         }.getOrDefault("")
+    }
+
+    /** Compatible with epoch ms/s, YYYY-MM-DD HH:mm:ss, MM-DD HH:mm (cross-year), and 今天/昨天/前天. */
+    fun normalizeTime(raw: String, now: Instant = Instant.now()): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        if (trimmed.length in 10..13 && trimmed.all { it in '0'..'9' }) return time(trimmed)
+        val clock = clockRegex.find(trimmed)
+        val hour = clock?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(0, 23) ?: 0
+        val minute = clock?.groupValues?.get(2)?.toIntOrNull()?.coerceIn(0, 59) ?: 0
+        val second = clock?.groupValues?.get(3)?.toIntOrNull()?.coerceIn(0, 59) ?: 0
+        val nowZoned = now.atZone(shanghai)
+        val dayMatch = fullDateRegex.find(trimmed)
+        if (dayMatch != null) {
+            val hasYear = dayMatch.groupValues[1].isNotEmpty()
+            var year = dayMatch.groupValues[1].toIntOrNull() ?: nowZoned.year
+            val month = dayMatch.groupValues[2].toIntOrNull() ?: return ""
+            val day = dayMatch.groupValues[3].toIntOrNull() ?: return ""
+            var candidate = runCatching { LocalDateTime.of(year, month, day, hour, minute, second).atZone(shanghai) }.getOrNull() ?: return ""
+            if (!hasYear && candidate.isAfter(nowZoned)) {
+                year -= 1
+                candidate = runCatching { LocalDateTime.of(year, month, day, hour, minute, second).atZone(shanghai) }.getOrNull() ?: return ""
+            }
+            return timestampFmt.format(candidate)
+        }
+        val relative = listOf("今天" to 0L, "昨天" to -1L, "前天" to -2L)
+        for ((word, offset) in relative) {
+            if (word in trimmed) {
+                val baseDate: LocalDate = nowZoned.toLocalDate().plusDays(offset)
+                val dt = ZonedDateTime.of(baseDate.year, baseDate.monthValue, baseDate.dayOfMonth, hour, minute, second, 0, shanghai)
+                return timestampFmt.format(dt)
+            }
+        }
+        return ""
     }
     private fun ztoText(t:JSONObject):String = first(t.str("traceDescText","originalDesc"),
         array(t.opt("traceDesc")).joinToString(""){it.str("value")},

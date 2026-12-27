@@ -44,3 +44,12 @@
 - 中通短信登录使用独立 WebView 配置文件，官网完成短信及滑块验证，校验收件接口后保存。密码方式沿用 Keystore。手动查询中通、圆通使用各自公开轨迹服务，账号详情可补全中通取件点。拼多多订单和驿站支持网页数据与站内接口两种来源。
 - `manual-index.json` 仅保留用户手动输入的运单号、时间及最近查询。详细轨迹保留在账号组合隔离的元数据中。切换账号时只恢复单号，匹配的账号和更新时间都一致才恢复完整手动轨迹。
 - 到站通知预览默认关闭。启动菜鸟、京东 App 仅使用明确的包名，不附加物流、订单、账号或验证码数据。
+
+## v1.55.3 完整上游对齐
+
+- **拼多多多格式 Cookie 导入与双域请求**：新增 `PastedCookieParser` 与 `CookieJarUtil`，支持标准 Cookie、请求头、Set-Cookie、cURL、JSON（含 Cookie-Editor）、Netscape、DevTools 表格、URL 编码及裸 Token 导入，校验 `PDDAccessToken` 并通过 `CarrierCredentials`（Android Keystore AES-GCM）加密存储。`WebParcelClient` 引入 `CookieSource` 抽象兼容独立 WebView 配置文件与加密 Cookie 源，拼多多代理接口附带 `?pdduid=`、`AccessToken` 请求头与 `yangkeduo.com` / `pinduoduo.com` 合并 Cookie。
+- **渠道协议与自动续期对齐**：中通官网短信登录提取 `OFFICIAL_TOKEN` 至 `x-token` 并转存 Keystore（同时兼容旧版 WebView 会话）；小米商城补齐 `X-User-Agent` 并在 `10001002` 时经 `mi.com` / `xiaomi.com` HTTPS 白名单自动执行 SSO 续期（上限 6 跳，拒绝非官方域跳转）；华为商城通过文本解析 `openapi.vmall.com/csrftoken.js`（不执行脚本）预取和在 `200917` 时自动刷新 `CSRF-TOKEN`，并拉取完整订单详情字段；京东商城对齐完整 `callOrderAPI` 表单与 `__jda` 提取 `openudid/uuid`。
+- **弹性只读重试与解析语义**：`NetworkCall.ReadPolicy` 仅对幂等只读接口在临时网络异常或 502/503/504 时执行最多 1 次重试，严格排除 `SSLException`、认证错误、限流与协程取消。补齐 `CarrierParser.normalizeTime`（相对日期与跨年 `MM-DD`）、`Parcel` 的 `logoUrl`/`coordinate`/`stationCoordinate` 分离解析、未签收 `needSms` 隐藏码、`PickupText`「已投递」、京东「已评价」、`StoreParser` 的 `__NEXT_DATA__` `initialState` 解包及非空字段优先、单件补查失败 `continue` 容错、SF 优先于 JD 路由、京东反查 SF 后补拉顺丰明细、非京东 YT 公开轨迹兜底以及手动刷新保留原快递公司与状态。
+- **设计系统与交互对齐**：新增 `ParcelTheme.kt` 明暗自适应设计 Token 与共享组件（`ParcelBadge`、`ParcelSectionHeader`、`ParcelEmptyCard`、`CopyToastBanner`、`InlineCopyButton`），未新增第三方依赖；补齐 9 渠道全显长按登录、首页持久化 `SyncStatusBar`、待取/签收内联视图切换、详情页快捷拨号/地图/顶部复制菜单/合并顺丰详情/下拉刷新、分组账号页与顶部同步概览、筛选弹窗分组计数与清除、查件页自动查单与确认清空。
+- **依赖与稳定性加固**：在保持 Kotlin 2.2.21 / AGP 8.13.2 / SDK 36 兼容前提下升级 `compose-bom` 至 `2026.06.01`、`activity-compose` 至 `1.13.1`、`webkit` 至 `1.18.0`、`work-runtime-ktx` 至 `2.12.0`；补充 Android 8–11 `backup_rules.xml` 全量禁备份配置，并为官方登录 `WebViewClient` 实现 `onRenderProcessGone` 避免渲染进程崩溃导致宿主闪退。
+

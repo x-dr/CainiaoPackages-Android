@@ -32,13 +32,13 @@ internal class LockerClient(private val context: Context) {
 
     private class Reply(val json: JSONObject, val authorization: String)
     private suspend fun request(path: String, params: Map<String,String>, post: Boolean = false,
-                                account: CarrierCredential? = null) = withContext(Dispatchers.IO) {
+                                account: CarrierCredential? = null, retry: Boolean = false) = withContext(Dispatchers.IO) {
         val url = ("https://consumer.fcbox.com"+path).toHttpUrl().newBuilder()
         params.forEach { (key,value) -> url.addQueryParameter(key,value) }
-        val builder = Request.Builder().url(url.build())
+        val builder = Request.Builder().url(url.build()).header("User-Agent", MOBILE_BROWSER_UA)
         if (post) builder.post(ByteArray(0).toRequestBody())
         if (account != null) builder.header("Authorization",account.token)
-        parcelHttp.newCall(builder.build()).awaitResponse().use { response ->
+        parcelHttp.executeRead(builder.build(), retry = retry).use { response ->
             coroutineContext.ensureActive()
             if (account != null && (response.code == 401 || CarrierCredentials.load(context,channel)?.id != account.id))
                 throw CarrierSessionRequired(channel)
@@ -82,7 +82,7 @@ internal class LockerClient(private val context: Context) {
     suspend fun parcels(): List<Parcel> {
         val account = CarrierCredentials.read(context,channel) ?: throw CarrierSessionRequired(channel)
         if (SessionLedger.state(context,channel,account.id) == AccountState.EXPIRED) throw CarrierSessionRequired(channel)
-        val response = request("/post/mobilePick/queryWaitPick",mapOf("channelCode" to "ANDROID_FC_APP"),account=account)
+        val response = request("/post/mobilePick/queryWaitPick",mapOf("channelCode" to "ANDROID_FC_APP"),account=account,retry=true)
         val cabinets = response.json.optJSONObject("data")?.optJSONArray("cabinets") ?: throw ApiFailure("丰巢未返回柜件列表")
         return LockerParser.parcels(array(cabinets))
     }

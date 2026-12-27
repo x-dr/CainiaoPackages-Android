@@ -17,18 +17,25 @@ internal class ParcelList(snapshot: Snapshot?, search: String, filters: Filters,
     private val filtered = searched.filter(filters::matches)
     private val scoped = filtered.filter { channel == null || channel in it.channels }
     private val received = scoped.filterNot { it.sent }.sortedByDescending { it.updated }
-    private val ready = received.filter { it.arrived }
-    private val delivering = received.filter { it.delivering }
-    private val transit = received.filter { !it.signed && !it.arrived && !it.delivering }
-    private val signed = received.filter { it.signed }.sortedByDescending { it.signedSortKey }
-    private val sent = scoped.filter { it.sent }.sortedByDescending { maxOf(it.updated,it.consignAt) }
-    private val friends = received.filter { it.friend }.sortedWith(compareBy<Parcel> { it.signed }.thenByDescending { it.signedSortKey })
-    private val pickup = if (groupStations) ready.groupBy { it.station.ifBlank { "未识别驿站" } }.toSortedMap().toList()
-        else listOf("待取件" to ready)
+    val ready = received.filter { it.arrived }
+    val delivering = received.filter { it.delivering }
+    val transit = received.filter { !it.signed && !it.arrived && !it.delivering }
+    val signed = received.filter { it.signed }.sortedByDescending { it.signedSortKey }
+    val sent = scoped.filter { it.sent }.sortedByDescending { maxOf(it.updated,it.consignAt) }
+    val friends = received.filter { it.friend }.sortedWith(compareBy<Parcel> { it.signed }.thenByDescending { it.signedSortKey })
+    val stationGroups: List<Pair<String, List<Parcel>>> =
+        if (groupStations) ready.groupBy { it.station.ifBlank { "未识别驿站" } }.toSortedMap().toList() else emptyList()
+    private val pickup = if (groupStations) stationGroups else listOf("待取件" to ready)
     private val onRoad = listOf("派送中" to delivering, "运输中" to transit)
     val manual = snapshot?.manual.orEmpty().filter {
         keyword.isEmpty() || listOf(it.mailNo,it.trace.company,it.trace.status).any { v -> v.contains(keyword,true) }
     }
+    val activeCount: Int get() = ready.size + delivering.size + transit.size
+    val transitCount: Int get() = delivering.size + transit.size
+    val deliveringCount: Int get() = delivering.size
+    val scopedCount: Int get() = scoped.size
+    val totalCount: Int get() = activeCount + signed.size + sent.size
+
     fun groups(tab: Tab): List<Pair<String,List<Parcel>>> = when (tab) {
         Tab.ACTIVE -> pickup + onRoad
         Tab.ALL -> pickup + onRoad + listOf("已签收" to signed,"我寄出的" to sent)
@@ -41,6 +48,9 @@ internal class ParcelList(snapshot: Snapshot?, search: String, filters: Filters,
     }.filter { it.second.isNotEmpty() }
 
     fun count(tab: Tab) = if (tab == Tab.MANUAL) manual.size else groups(tab).sumOf { it.second.size }
+
+    fun channelTotal(ch: Channel?): Int =
+        if (ch == null) filtered.size else filtered.count { ch in it.channels }
 
     // Channel totals reflect the active category, before applying the channel selection.
     fun channelCounts(tab: Tab): Map<Channel?,Int> {

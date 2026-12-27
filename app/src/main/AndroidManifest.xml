@@ -6,7 +6,7 @@
         <package android:name="com.jingdong.app.mall" />
     </queries>
     <application android:name=".ParcelApplication" android:label="我的快递" android:icon="@drawable/ic_parcel_widget" android:theme="@style/AppTheme"
-        android:allowBackup="false" android:dataExtractionRules="@xml/data_extraction_rules" android:usesCleartextTraffic="false">
+        android:allowBackup="false" android:fullBackupContent="@xml/backup_rules" android:dataExtractionRules="@xml/data_extraction_rules" android:usesCleartextTraffic="false">
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

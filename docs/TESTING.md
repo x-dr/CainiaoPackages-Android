@@ -81,3 +81,21 @@ Android 版本号 1.55.2，versionCode 8。对照上游 `e83f5fd`，所有样例
 - 验证中通官网短信与滑块、取消登录、密码与网页登录切换、拼多多订单与多多驿站。平台要求补充验证时停止自动请求，返回官网处理。中通官网会话能否用于收件查询、京东商城是否还要求额外的官方请求参数均未实测。
 - 未登录查件、手动列表刷新、多选与删除、切换账号后只保留手输号码、详情补查、到站提醒和锁屏隐私待验证。检查菜鸟和京东 App 已安装、未安装两种启动行为。入口仅启动官方 App，不提供原生身份码。
 - 本次仍是调试构建。未执行正式签名、真机覆盖安装和 Release 发布。
+
+## Android v1.55.3 完整上游对齐
+
+Android 版本号 1.55.3，versionCode 9。对照上游 `e83f5fd`，所有单元测试样例均使用虚构数据，不包含真实运单、账号、Cookie 或 Token。
+
+### 本地验证
+
+- `gradle --no-daemon --offline --max-workers=3 :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --continue`（通过本地临时镜像脚本预缓存依赖后离线复测）成功。**69 项单元测试全部通过，0 失败，0 跳过**：`BrowsingTest` 9 项、`ChannelTest` 11 项、`JdExpressTest` 11 项、`ParcelTest` 10 项、`UpstreamTest` 18 项，以及新增 `UpstreamParityTest` 10 项（覆盖拼多多 11 种粘贴 Cookie 格式与诊断报错、双域 Cookie 合并、相对/跨年日期规范化、菜鸟坐标与 Logo 分离解析及未签收隐藏码、`PickupText`「已投递」、京东「已评价」与完整表单参数、`StoreParser` `__NEXT_DATA__` 解包与非空优先、小米 SSO 白名单续期与恶意跳转拦截、华为 CSRF 刷新、京东 `__jda` 提取、`ReadPolicy` 禁止重试 TLS/认证/取消、SF 优先路由与 YT 公开兜底、手动刷新元数据保留以及时间/拨号/地图格式化）。
+- Lint 报告 **0 错误、0 警告**（实质修复 11 处代码/配置告警并补齐 Android 8–11 `backup_rules.xml` 与 WebView `onRenderProcessGone` 渲染进程崩溃兜底；升级 `activity-compose:1.13.1`、`webkit:1.18.0`、`work-runtime-ktx:2.12.0` 及兼容 SDK 36 / AGP 8.13.2 的最高 `compose-bom:2026.06.01`；对 4 处 `check(commit())`、2 处官方登录页 JS 与 1 处 `compose-bom` 版本锁定保留了带安全/兼容说明的精确局部标注）。
+- `apksigner verify --verbose` 验证 `app-debug.apk` 通过 APK Signature Scheme v2 签名校验（1 signer）。`aapt dump badging` 与 `apkanalyzer manifest print` 确认 `package="io.github.xdr.cainiaopackages"`、`versionCode="9"`、`versionName="1.55.3"`、`minSdkVersion="26"`、`targetSdkVersion="36"`、`allowBackup="false"`、`fullBackupContent` 禁用与 `usesCleartextTraffic="false"`。
+- Debug APK SHA-256：`d63e5d229da6b1a729baa60c51437fce89b037b8fb98a334e7009759f784fbf5`。
+
+### 待真机验证与阻塞项
+
+- 当前云端 Linux 环境无 Android 真机/模拟器，未使用任何真实账号或真实接口完成端到端实测。
+- 待使用本人账号在真机逐项验证：拼多多粘贴 Cookie 与网页双模式切换及重启恢复、中通官网短信提取 `OFFICIAL_TOKEN` 并查询收件、小米商城过期触发 SSO 自动续期、华为商城 `200917` 自动刷新 CSRF 与完整详情、京东商城完整表单参数同步与反查顺丰明细、圆通图形码点击换图与错误保留、详情页快捷拨号与地图定位跳转、9 渠道筛选条与深浅色/大字号滚动表现。
+- 本次构建为 Debug 签名包，未执行正式 Release 签名、真机覆盖升级及 GitHub Releases 发布；正式发布仍须通过真机 P0 门禁与 `acceptance_verified` 签名验收流程。
+

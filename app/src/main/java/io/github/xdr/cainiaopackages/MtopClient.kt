@@ -2,6 +2,7 @@ package io.github.xdr.cainiaopackages
 
 import android.webkit.CookieManager
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Dispatchers
@@ -32,7 +33,8 @@ object MtopClient {
         withContext(Dispatchers.IO) {
             val endpoint="$host/h5/${api.lowercase(Locale.ROOT)}/1.0/"
             val payload=data.toString()
-            repeat(3) {
+            val canRetry=api=="mtop.cainiao.lpc.packageservice.queryPdsPackageDataList"
+            repeat(4) {
                 val header=cookies(endpoint)
                 val identity=accountKey()?:throw SessionRequired()
                 val user=cookie(header,"unb")
@@ -47,7 +49,7 @@ object MtopClient {
                     .addQueryParameter("type","originaljson").addQueryParameter("dataType","json")
                     .addQueryParameter("data",payload).build()
                 val req=Request.Builder().url(url).header("Referer","https://h5.m.taobao.com/").header("Cookie",header).build()
-                http.newCall(req).awaitResponse().use { response ->
+                http.executeRead(req,retry=canRetry).use { response ->
                     coroutineContext.ensureActive()
                     if(accountKey()!=identity)throw SessionRequired()
                     if(response.code==401){
@@ -92,8 +94,11 @@ object MtopClient {
         val primary=request(c,"mtop.cainiao.logisticsdetail.packages.pid.orderCode.mailNo.get",JSONObject().put("mailNo",mailNo))
         val first=parseTrace(primary)
         if(first.nodes.isNotEmpty()) return first
-        val cp=request(c,"mtop.taobao.logisticsDetailTraceQueryService.queryCpByMailNo",JSONObject().put("mailNo",mailNo))
-        val cpCode=array(cp.optJSONObject("data")?.opt("result")).firstOrNull()?.str("tpCode","cpCode").orEmpty()
+        val cpCode=try {
+            val cp=request(c,"mtop.taobao.logisticsDetailTraceQueryService.queryCpByMailNo",JSONObject().put("mailNo",mailNo))
+            array(cp.optJSONObject("data")?.opt("result")).firstOrNull()?.str("tpCode","cpCode").orEmpty()
+        } catch(e:CancellationException){ throw e }
+        catch(_:Exception){ "" }
         val data=JSONObject().put("mailNo",mailNo).put("cpCode",cpCode).put("actor","RECEIVER")
         listOf("isShowAllDetail","isShowExceptionDetail","isShowExpressMan","isShowConsignDetail","isShowDeliveryProgress","isShowStationProxyOrder","isShowServiceProvider","isStandard","isUnique","ignoreInvalidNode").forEach{data.put(it,true)}
         return parseTrace(request(c,"mtop.taobao.logisticstracedetailservice.queryalltrace",data))
@@ -102,7 +107,13 @@ object MtopClient {
         val outer=obj(json.opt("data"));val inner=outer.optJSONObject("data")?:outer
         val containers=listOfNotNull(array(inner.opt("result")).firstOrNull(),inner.optJSONObject("result"),inner,outer)
         val company=containers.firstNotNullOfOrNull{it.str("partnerName","cpName","companyName","logisticsCompanyName").takeIf(String::isNotBlank)}.orEmpty()
-        val status=containers.firstNotNullOfOrNull{it.str("logisticsStatusDesc","statusDesc","logisticsStatus","status").takeIf(String::isNotBlank)}.orEmpty()
+        val status=containers.firstNotNullOfOrNull{c ->
+            val code=c.str("logisticsStatus","packageStatus","status")
+            when {
+                code.equals("SIGN",true) -> "已签收"
+                else -> c.str("logisticsStatusDesc","statusDesc").ifBlank { code.takeIf{it.length<=12}.orEmpty() }
+            }.takeIf(String::isNotBlank)
+        }.orEmpty()
         for(c in containers) for(key in listOf("detailList","traceList","transitList","traces","routeList")) {
             val nodes=array(c.opt(key)).mapNotNull{val s=it.str("standerdDesc","standardDesc","statusDesc","desc","content");if(s.isBlank()) null else TraceNode(it.str("time","ocurrTimeStr","occurTimeStr","gmtCreate"),s)}
             if(nodes.isNotEmpty()) return Trace(company,status,if(nodes.all{it.time.length>=10}) nodes.sortedByDescending{it.time} else nodes.reversed())

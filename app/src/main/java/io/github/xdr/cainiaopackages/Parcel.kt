@@ -39,7 +39,8 @@ data class Parcel(
     val trade: String = "", val quantity: Int = 0,
     val channels:Set<Channel> = setOf(Channel.TAOBAO),val sent:Boolean=false,
     val sender:String="",val courier:String="",val createdAt:String="",
-    val orderId: String = "", val boxSpot: String = "", val eta: String = ""
+    val orderId: String = "", val boxSpot: String = "", val eta: String = "",
+    val logoUrl: String = "", val coordinate: String = "", val stationCoordinate: String = ""
 ) {
     val id get() = mailNo.trim().uppercase(Locale.ROOT).ifBlank { orderId } + if(sent) "-sent" else ""
     val displayNumber get() = mailNo.ifBlank {
@@ -56,10 +57,11 @@ data class Parcel(
     val searchable get() = listOf(displayNumber,orderId,boxSpot,company,title,shop,pickup,station,recipient,sourceName,route,latest,sender,courier,channels.joinToString("+"){it.label})
     fun fields(): List<Pair<String,String>> = listOf(
         "运单号" to mailNo, "订单号" to orderId.takeUnless { it.startsWith("fc:") }.orEmpty().substringAfter(':'),
-        "格口位置" to boxSpot, "预计送达" to eta, "快递公司" to company,"状态" to label,"商品" to title,"店铺" to shop,
+        "格口位置" to boxSpot, "预计送达" to if(signed) "" else eta, "快递公司" to company,"状态" to label,"商品" to title,"店铺" to shop,
         "来源" to sourceName,"数据渠道" to channels.joinToString("+"){it.label},"寄件方" to sender,"快递员姓名" to courier,"订单创建时间" to createdAt,"类型" to if(sent) "寄件" else if(friend) "亲友件" else "收件","收件人" to receiver,"绑定备注" to remark,"收件号码" to phone,
         "线路" to route,"收件地址" to address,"驿站" to station,"驿站地址" to stationAddress,
         "驿站电话" to stationPhone,"快递员电话" to courierPhone,"驿站营业" to officeTime,
+        "订单关联坐标" to coordinate,"驿站坐标" to stationCoordinate,
         "揽收时间" to consignAt,"签收时间" to signedAt,"更新时间" to updated,
         "取件码" to if(signed) "" else pickup,"商品件数" to if(quantity>0) quantity.toString() else "",
         "最新物流" to latest
@@ -97,16 +99,17 @@ object ParcelParser {
         val code=first(s.str("authCode","pickUpCode","pickupCode"),f.str("stationOrderPickUpCode")).replace("取件码","").trim(' ',':','：','\n','\r','\t')
         val allowed=flag(p.opt("showPickupCode"))!=false && flag(s.opt("showAuthCode"))!=false
         val hidden=code.lowercase(Locale.ROOT) in setOf("needsms","need_sms")
-        val pickup=if(allowed && code.lowercase(Locale.ROOT) !in setOf("","0","-1","needsms","need_sms","null","none","true","false")) code else ""
+        val pickup=if(allowed && code.lowercase(Locale.ROOT) !in setOf("","0","-1","needsms","need_sms","null","none","true","false")) code.take(50) else ""
         val relation=f.str("receiverPhoneRelation").takeIf{it in setOf("0","1")}.orEmpty()
         val shop=if(source in setOf("TAOBAO","TMALL") || sourceName in setOf("淘宝","天猫"))
             first(*listOf(p,f,b,bf).map{it.str("shopName","sellerShopName","storeName")}.toTypedArray(),bf.str("sellerNick"),b.str("sellerNick"),f.str("sellerNick"),p.str("sellerNick")) else ""
-        val image=first(*items.map{it.str("itemPic")}.toTypedArray(),p.str("partnerLogoUrl"))
+        val image=first(*items.map{it.str("itemPic")}.toTypedArray())
+        val logo=p.str("partnerLogoUrl")
         val parcel=Parcel(no, company=first(p.str("partnerName","cpName","companyName"),obj(p.opt("cpInfo")).str("cpName","name")),
             status=p.str("logisticsStatusDesc","statusDesc","status"),statusCode=p.str("logisticsStatus","packageStatus","status"),
             title=first(f.str("recommendPackageTitle"),*items.map{it.str("itemTitle")}.toTypedArray()),
-            image=safeImage(image),shop=shop,station=s.str("stationName","pointName","name"),pickup=pickup,
-            codeHidden=allowed && hidden && flag(s.opt("stationPackage"))!=false,
+            image=safeImage(image),logoUrl=safeImage(logo),shop=shop,station=s.str("stationName","pointName","name"),pickup=pickup,
+            codeHidden=hidden && flag(s.opt("stationPackage"))!=false,
             source=source,sourceName=sourceName,sourceIcon=f.str("iconFromSource"),relation=relation,
             receiver=first(p.str("receiverName"),b.str("receiverName")),phone=first(p.str("receiverTel"),b.str("receiverTel"),s.str("contactPhone")),
             remark=f.str("bindingRemark"),route=listOf(first(p.str("senderAddr"),b.str("senderAddr")),first(p.str("receiverAddr"),b.str("receiverAddr"))).filter{it.isNotBlank()}.joinToString(" → "),
@@ -114,9 +117,23 @@ object ParcelParser {
             signedAt=p.str("signedDate"),consignAt=first(p.str("consignDate"),b.str("consignDate")),
             address=f.str("combineReceiverAddress"),stationAddress=s.str("stationDeliveryAddress").replace("^^^",""),
             stationPhone=s.str("mobile"),courierPhone=p.str("postmanMobile"),officeTime=s.str("officeTime"),
+            coordinate=coordinate(bf.str("latitude"),bf.str("longitude")),
+            stationCoordinate=coordinate(s.str("stationLat"),s.str("stationLng"),scaled=true),
+            eta=p.str("deliveryDate"),
             sent=source=="GENERAL_SENDER" || f.str("iconFromSource").uppercase(Locale.ROOT) in setOf("SEND","SENDER"),
             trade=first(bf.str("tradeStatus"),b.str("tradeStatus"),p.str("tradeStatus")),quantity=first(p.str("goodsNum"),b.str("goodsNum")).toIntOrNull()?:0)
         return if(parcel.signed) parcel.copy(pickup="",codeHidden=false) else parcel
+    }
+    internal fun coordinate(lat:String,lng:String,scaled:Boolean=false):String {
+        var y=lat.toDoubleOrNull() ?: return ""
+        var x=lng.toDoubleOrNull() ?: return ""
+        if(!y.isFinite() || !x.isFinite()) return ""
+        if(scaled && (kotlin.math.abs(y)>90 || kotlin.math.abs(x)>180) && '.' !in lat && '.' !in lng) {
+            y /= 100_000.0
+            x /= 100_000.0
+        }
+        if(kotlin.math.abs(y)>90 || kotlin.math.abs(x)>180 || (y==0.0 && x==0.0)) return ""
+        return "$y,$x"
     }
     internal fun safeImage(raw:String):String {
         val url=when{raw.startsWith("//")->"https:"+raw;raw.startsWith("http://")->"https://"+raw.removePrefix("http://");raw.startsWith("i")->"https://img.alicdn.com/imgextra/"+raw;else->raw}

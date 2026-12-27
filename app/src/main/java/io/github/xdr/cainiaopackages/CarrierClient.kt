@@ -32,8 +32,12 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
+
 data class CarrierCredential(val id:String,val phone:String,val token:String,val cookies:List<String> = emptyList())
 object CarrierCredentials {
+    private val cookieJson = Json { ignoreUnknownKeys = true }
     private fun file(c:Context,ch:Channel)=AtomicFile(File(c.noBackupFilesDir,"credential-"+ch.name))
     private fun alias(ch:Channel)="parcel-credential-"+ch.name
     private fun key(ch:Channel):SecretKey {
@@ -52,7 +56,7 @@ object CarrierCredentials {
             val cipher=Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE,key(ch),GCMParameterSpec(128,Base64.decode(raw.getString("iv"),Base64.NO_WRAP)))
             val data=JSONObject(cipher.doFinal(Base64.decode(raw.getString("data"),Base64.NO_WRAP)).decodeToString())
-            CarrierCredential(data.getString("id"),data.getString("phone"),data.getString("token"),
+            CarrierCredential(data.getString("id"),data.optString("phone",""),data.getString("token"),
                 data.optJSONArray("cookies")?.let{arr->(0 until arr.length()).mapNotNull{arr.optString(it).takeIf(String::isNotBlank)}}.orEmpty())
         }catch(e:java.io.FileNotFoundException){
             if(file(c,ch).baseFile.exists())throw ApiFailure("无法读取本地登录凭据")
@@ -71,6 +75,34 @@ object CarrierCredentials {
         require(ch!=Channel.TAOBAO&&phone.length==11&&token.isNotBlank())
         save(c,ch,CarrierCredential(UUID.randomUUID().toString(),phone,token,cookies))
         SessionLedger.reset(c,ch)
+    }
+    @Synchronized fun loginToken(c:Context,ch:Channel,token:String,phone:String="",cookies:List<String> = emptyList()){
+        require(ch!=Channel.TAOBAO&&token.isNotBlank())
+        save(c,ch,CarrierCredential(UUID.randomUUID().toString(),phone,token,cookies))
+        SessionLedger.reset(c,ch)
+    }
+    @Synchronized fun savePddCookies(c:Context,cookies:List<StoredCookie>){
+        val normalized=CookieJarUtil.normalizePddCookies(cookies)
+        val token=normalized.firstOrNull{it.name=="PDDAccessToken"&&it.value.isNotBlank()}?.value
+            ?: throw ApiFailure("未检测到拼多多登录态（缺少 PDDAccessToken）")
+        val uid=normalized.firstOrNull{it.name=="pdd_user_id"&&it.value.isNotBlank()}?.value.orEmpty()
+        val encoded=cookieJson.encodeToString(ListSerializer(StoredCookie.serializer()),normalized)
+        save(c,Channel.PDD,CarrierCredential(UUID.randomUUID().toString(),uid,token,listOf(encoded)))
+        SessionLedger.reset(c,Channel.PDD)
+    }
+    @Synchronized fun readPddCookies(c:Context):Pair<CarrierCredential,List<StoredCookie>>? {
+        val cred=read(c,Channel.PDD) ?: return null
+        val raw=cred.cookies.firstOrNull() ?: return null
+        val list=runCatching{cookieJson.decodeFromString(ListSerializer(StoredCookie.serializer()),raw)}.getOrNull() ?: return null
+        return cred to list
+    }
+    @Synchronized fun updatePddCookies(c:Context,old:CarrierCredential,cookies:List<StoredCookie>){
+        val current=load(c,Channel.PDD)
+        if(current?.id==old.id){
+            val encoded=cookieJson.encodeToString(ListSerializer(StoredCookie.serializer()),cookies)
+            val next=current.copy(cookies=listOf(encoded))
+            if(next!=current) save(c,Channel.PDD,next)
+        }
     }
     @Synchronized fun updateSession(c:Context,ch:Channel,old:CarrierCredential,token:String,cookies:List<String>){
         val current=load(c,ch)
@@ -111,6 +143,13 @@ class CarrierSessionRequired(val channel:Channel):Exception(channel.label+"登�
 class CarrierClient(private val c:Context,private val ch:Channel,
                     private val website:android.webkit.CookieManager?=null,private val profileId:String?=null){
     init { require(website==null || ch==Channel.ZTO) }
+    companion object {
+        internal fun extractZtoOfficialToken(manager:android.webkit.CookieManager):String {
+            val fromSite=CookieJarUtil.cookieValue(manager.getCookie("https://www.zto.com/"),"OFFICIAL_TOKEN")
+            if(fromSite.isNotBlank()) return fromSite
+            return CookieJarUtil.cookieValue(manager.getCookie("https://hdgateway.zto.com/"),"OFFICIAL_TOKEN")
+        }
+    }
     private fun checkProfile() {
         if (profileId!=null && (WebAccounts.id(c,ch)!=profileId || SessionLedger.state(c,ch,profileId)==AccountState.EXPIRED))
             throw CarrierSessionRequired(ch)
@@ -139,17 +178,21 @@ class CarrierClient(private val c:Context,private val ch:Channel,
         if(ch==Channel.YTO)builder.header("source","PC")
         if (auth && website!=null) {
             check(url.isHttps && url.host==WebSite.ZTO.api && url.port==443)
+            val officialToken=extractZtoOfficialToken(website)
+            if(officialToken.isNotBlank()) builder.header("x-token",officialToken)
             val cookies=website.getCookie(url.toString())
-            if(cookies.isNullOrBlank())throw CarrierSessionRequired(ch)
-            builder.header("Cookie",cookies)
+            if(officialToken.isBlank() && cookies.isNullOrBlank()) throw CarrierSessionRequired(ch)
+            if(!cookies.isNullOrBlank()) builder.header("Cookie",cookies)
         }
         if(credential!=null)builder.header(if(ch==Channel.ZTO)"x-token" else "jwt-token",credential.token)
         if(get)builder.get() else builder.post((body?.toString()?: "").toRequestBody(if(body!=null)media else null))
-        http.newCall(builder.build()).awaitResponse().use{r->
+        val retryable=path in setOf("/Order_GetReceiveList","/Order_GetList","/ec/order/queryRecieveOrderListByDc","/ec/order/orderList")
+        http.executeRead(builder.build(),retry=retryable).use{r->
             checkProfile()
             if(credential!=null&&CarrierCredentials.load(c,ch)?.id!=credential.id)throw CarrierSessionRequired(ch)
             if(AccountPolicy.expired(ch,r.code,"",auth)){
-                credential?.let{SessionLedger.record(c,ch,it.id,AccountState.EXPIRED)}
+                val idToMark=credential?.id ?: profileId
+                idToMark?.let{SessionLedger.record(c,ch,it,AccountState.EXPIRED)}
                 throw CarrierSessionRequired(ch)
             }
             val parsed=try{JSONTokener(r.body?.string().orEmpty()).nextValue()}catch(_:Exception){
@@ -160,7 +203,8 @@ class CarrierClient(private val c:Context,private val ch:Channel,
             val dict=parsed as? JSONObject
             val code=dict?.str("statusCode","code").orEmpty()
             if(AccountPolicy.expired(ch,r.code,code,auth)){
-                credential?.let{SessionLedger.record(c,ch,it.id,AccountState.EXPIRED)}
+                val idToMark=credential?.id ?: profileId
+                idToMark?.let{SessionLedger.record(c,ch,it,AccountState.EXPIRED)}
                 throw CarrierSessionRequired(ch)
             }
             if(!r.isSuccessful)throw ApiFailure(ch.label+"请求失败（HTTP "+r.code+"）")
@@ -253,11 +297,14 @@ class CarrierClient(private val c:Context,private val ch:Channel,
         .put("startTime",start).put("endTime",end).put("keyword","").put("pageIndex",page).put("pageSize",50)
         .apply{if(!sent){put("statusList",JSONArray());put("contactLabelValues",JSONArray());put("loadMore",false)}}
 
-    suspend fun verifyWebsite() {
+    suspend fun verifyWebsite(): String {
         require(ch==Channel.ZTO && website!=null)
+        val token=extractZtoOfficialToken(website)
+        if(token.isBlank()) throw ApiFailure("未取到中通登录态，请确认已在官网看到「我的快递」后再点完成")
         val now=ZonedDateTime.now(ZoneId.of("Asia/Shanghai"))
         val fmt=DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss",Locale.ROOT)
         page(request("/Order_GetReceiveList",ztoPage(now.minusDays(1).format(fmt),now.format(fmt),1,false)).json)
+        return token
     }
     suspend fun parcels(days:Int=180):List<Parcel>{
         if(ch==Channel.YTO){

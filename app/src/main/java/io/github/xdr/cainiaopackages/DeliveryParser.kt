@@ -10,7 +10,7 @@ internal object PickupText {
     private val voucher = Regex("""凭[:：\s【\[（(]*([A-Za-z0-9-]{4,14})[】\]）)\s]*(?:至|到|前往|取件|领取)""")
     private val place = Regex("""【([^】]{0,40}?(?:驿站|自提点|代收点|快递柜|自提柜|丰巢|门卫|超市)[^】]{0,20})】""")
     private val phone = Regex("""(?<!\d)1[3-9]\d{9}(?!\d)""")
-    private val waiting = listOf("待取","待自提","待提货","暂存","已放入","已存放","已入库","已到驿站","凭取件码","取件码")
+    private val waiting = listOf("待取","待自提","待提货","暂存","已投递","已放入","已存放","已入库","已到驿站","凭取件码","取件码")
     fun clean(value: String) = value.removePrefix("取件码").trim(' ',':','：','\n','\r','\t')
         .takeUnless { it.lowercase(Locale.ROOT) in setOf("0","-1","none","null","needsms","need_sms","true","false") || "暂无" in it }.orEmpty()
     fun code(text: String) = clean((named.find(text) ?: voucher.find(text))?.groupValues?.get(1).orEmpty())
@@ -31,6 +31,7 @@ data class SfDetail(
 }
 
 internal object SfParser {
+    const val LOGO_URL = "https://img.alicdn.com/imgextra/i4/6000000002393/O1CN011TY2QUOdnU7UPBc_!!6000000002393-2-urc.png"
     private val status = mapOf("2" to ("运送中" to "TRANSPORT"), "3" to ("派送中" to "DELIVERING"),
         "4" to ("已签收" to "SIGNED"), "8" to ("已退回" to "SIGNED"), "9" to ("已转寄" to "TRANSPORT"),
         "10" to ("已取件" to "SIGNED"), "11" to ("待取件" to "ARRIVED"), "12" to ("异常" to "EXCEPTION"),
@@ -53,6 +54,7 @@ internal object SfParser {
         val end = if (signed) first(CarrierParser.time(item.str("endTime")), time) else ""
         return Parcel(no, company="顺丰速运", status=if (ready) "待取件" else label, statusCode=if (ready) "ARRIVED" else code,
             channels=setOf(Channel.SF), source="GENERAL_RECEIVER", sourceName="顺丰", sourceIcon="RECEIVE",
+            logoUrl=LOGO_URL,
             station=if (ready) PickupText.station(latest) else "", pickup=if (ready) PickupText.code(latest) else "",
             route=route(item.str("originOld","origin"),item.str("destinationOld","destination")),
             latest=latest, updated=first(end,time), signedAt=end, courierPhone=PickupText.phone(latest),
@@ -103,6 +105,7 @@ internal object LockerParser {
                 if (Logistics.signed(status,"")) continue
                 add(Parcel(no, orderId="fc:$key", company=pkg.str("companyName").ifBlank { "丰巢快递" },
                     status=status, statusCode="ARRIVED", pickup=code, boxSpot=box.str("location"),
+                    logoUrl=ParcelParser.safeImage(pkg.str("companyLogoUrl")),
                     station=station, stationAddress=address, phone=pkg.str("clientMobile"), courierPhone=pkg.str("staffMobile"),
                     updated=CarrierParser.time(pkg.str("sendTm")), channels=setOf(Channel.FC), sourceName="丰巢",
                     source="GENERAL_RECEIVER", sourceIcon="RECEIVE"))

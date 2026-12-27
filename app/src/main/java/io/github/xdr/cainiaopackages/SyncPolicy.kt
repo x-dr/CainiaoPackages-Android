@@ -36,9 +36,9 @@ object AccountPolicy {
             })
         }
         val channels=mutableListOf<Channel>()
+        if(waybillPattern.matches(no) && (no.startsWith("SF",true) || Channel.SF in preferred)) channels.add(Channel.SF)
         val jdOrder = Channel.JD in preferred && JdOrders.numericId(orderId) != null
         if(Channel.JD in active && (jdWaybill || jdOrder)) channels.add(Channel.JD)
-        if(waybillPattern.matches(no) && (no.startsWith("SF",true) || Channel.SF in preferred)) channels.add(Channel.SF)
         for(ch in listOf(Channel.PDD,Channel.MI,Channel.HW))
             if(orderId.startsWith(ch.name.lowercase()+":") && ch in preferred) channels.add(ch)
         if(no.isNotBlank()) {
@@ -49,6 +49,11 @@ object AccountPolicy {
             channels.addAll(if(matched.isEmpty() && !jdScoped) providers else matched)
         }
         return channels.filter { it in active }
+    }
+
+    fun allowPublicYtoDetail(no: String, preferred: Set<Channel>, active: Set<Channel>): Boolean {
+        val jdScoped = JdExpress.traceNumber(no) != null || Channel.JD in preferred
+        return !jdScoped && no.startsWith("YT", true) && Channel.YTO !in active
     }
 
     fun manualChannels(no:String, active:Set<Channel>, linked:Set<Channel>):List<Channel> {
@@ -88,9 +93,12 @@ object SessionLedger {
         val p=prefs(c)
         return AccountPolicy.state(id,p.getString(ch.name+".id",null),p.getString(ch.name+".state",null)?.let{runCatching{AccountState.valueOf(it)}.getOrNull()})
     }
+    // KTX SharedPreferences.edit(commit = true) discards the boolean result of commit().
+    @android.annotation.SuppressLint("UseKtx")
     @Synchronized fun record(c:Context,ch:Channel,id:String,state:AccountState) {
         check(prefs(c).edit().putString(ch.name+".id",id).putString(ch.name+".state",state.name).commit()){"无法保存账号状态"}
     }
+    @android.annotation.SuppressLint("UseKtx")
     @Synchronized fun reset(c:Context,ch:Channel) {
         check(prefs(c).edit().remove(ch.name+".id").remove(ch.name+".state").commit()){"无法清除账号状态"}
     }

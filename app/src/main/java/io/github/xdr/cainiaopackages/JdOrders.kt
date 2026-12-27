@@ -10,7 +10,7 @@ internal data class JdRow(val parcel: Parcel, val references: Set<String>)
 internal object JdOrders {
     private val numeric = Regex("[0-9]{1,32}")
     private val ignored = listOf("取消","关闭","退款","售后","待付款","等待付款","待支付","未支付","待分享","待成团","拼团中","待使用")
-    private val completed = listOf("订单完成","交易完成","服务完成","配送完成","已完成","签收","已取","交易成功","待评价","已收货","已送达","妥投")
+    private val completed = listOf("订单完成","交易完成","服务完成","配送完成","已完成","签收","已取","交易成功","待评价","已评价","已收货","已送达","妥投")
     private val pending = listOf("未取","待取","待自提","待发货","待出库","未发货","待配送","未配送")
     private val virtualShops = listOf("保障服务","京东服务","充值中心","虚拟商品")
     private val html = Regex("<[^>]*>")
@@ -110,8 +110,11 @@ internal object JdOrders {
         }
         val product = goods.firstOrNull()
         val name = product?.str("wname","wareName","skuName","goodsName","title","name").orEmpty().ifBlank { "京东订单" }
-        val created = CarrierParser.time(row.str("dataSubmit","dateSubmit","createTime"))
-        val updated = first(CarrierParser.time(progress.str("tip","messageTime")),created)
+        val rawCreated = row.str("dataSubmit","dateSubmit","createTime")
+        val created = CarrierParser.normalizeTime(rawCreated).ifEmpty { CarrierParser.time(rawCreated) }
+        val rawTip = progress.str("tip","messageTime")
+        val tipTime = CarrierParser.normalizeTime(rawTip)
+        val updated = first(tipTime,created)
         val company = holders.firstNotNullOfOrNull { company(it).ifBlank { null } }
             ?: if (number.startsWith("JD")) "京东快递" else "京东商城"
         return Parcel(mailNo=number,orderId=if (id.isEmpty()) "" else "jd:$id",channels=setOf(Channel.JD),
@@ -120,6 +123,7 @@ internal object JdOrders {
             title=if (goods.size>1) "$name 等 "+goods.size+" 件" else name,quantity=goods.size,
             shop=first(row.str("shopName"),obj(row.opt("shopInfo")).str("shopName")),
             image=ParcelParser.safeImage(product?.str("imageurl","imageUrl").orEmpty()),
+            logoUrl=JdExpress.LOGO_URL,
             createdAt=created,updated=updated,signedAt=if (done) updated else "",
             station=PickupText.station(text),pickup=if (ready) first(PickupText.clean(progress.str("checkCode")),PickupText.code(text)) else "",
             eta=if (!done && !ready) eta.find(text)?.value.orEmpty() else "")
@@ -152,7 +156,8 @@ internal object JdOrders {
                 val text = item.str("message","content","opeRemark","desc","description","trackNodeState","opeTitle","descr")
                     .replace(html,"").trim()
                 if (text.isEmpty() || text.startsWith("收货地址：") || text.startsWith("收货地址:")) continue
-                val stamp = CarrierParser.time(item.str("crateTime","createTime","opeTime","operateTime","msgTime","time"))
+                val rawTime = item.str("crateTime","createTime","opeTime","operateTime","msgTime","time")
+                val stamp = CarrierParser.normalizeTime(rawTime).ifEmpty { CarrierParser.time(rawTime) }
                 add(TraceNode(stamp,text))
             }
         }
