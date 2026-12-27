@@ -22,43 +22,55 @@ internal val parcelHttp = OkHttpClient.Builder().followRedirects(false).followSs
 
 private fun JSONObject.body() = toString().toRequestBody("application/json;charset=utf-8".toMediaType())
 
-/** One WebView profile, one HTTPS API host. Only list, shipment and delivery queries. */
+/** One WebView profile per platform. Only explicitly selected HTTPS services are queried. */
 internal class WebParcelClient(
     private val site: WebSite, private val manager: CookieManager,
+    private val jdOrders: Boolean = false,
     private val current: () -> Boolean = { true }
 ) {
     private val ch = site.channel
-    private val origin = if (site == WebSite.JD) "https://logistics-mrd.jd.com" else "https://"+site.login.toHttpUrl().host
-    private val jd by lazy {
+    internal val jd by lazy {
         check(site == WebSite.JD)
-        JdExpressClient { path, payload ->
+        val express = JdExpressClient { path, payload ->
             request(path,payload.toString().toRequestBody("application/json;charset=utf-8".toMediaType()))
         }
+        JdClient(express,if (jdOrders) { call, body ->
+            request("/api",call.form(body),order=call)
+        } else null)
     }
-
-    suspend fun jdTrace(no: String): Trace = jd.trace(no)
 
     private fun invalid(): Nothing = throw ApiFailure(ch.label+"未返回有效数据，请在官网检查登录或验证要求")
 
     private suspend fun request(path: String, body: RequestBody? = null, query: Map<String,String> = emptyMap(),
-                                html: Boolean = false): JSONObject {
+                                html: Boolean = false, order: JdOrderCall? = null): JSONObject {
         coroutineContext.ensureActive()
         if (!current()) throw CarrierSessionRequired(ch)
-        val url = ("https://"+site.api+path).toHttpUrl().newBuilder().apply {
+        val origin = when {
+            order != null -> "https://o.m.jd.com"
+            site == WebSite.JD -> "https://logistics-mrd.jd.com"
+            else -> "https://"+site.login.toHttpUrl().host
+        }
+        val host = if (order==null) site.api else "api.m.jd.com"
+        val url = ("https://"+host+path).toHttpUrl().newBuilder().apply {
+            if (order != null) {
+                check(site==WebSite.JD && jdOrders && path=="/api" && query.isEmpty())
+                addQueryParameter("appid","order")
+                addQueryParameter("functionId",order.function)
+            }
             query.forEach { (key,value) -> addQueryParameter(key,value) }
         }.build()
-        check(url.host == site.api && url.isHttps && url.port == 443)
+        check(url.host == host && url.isHttps && url.port == 443)
         val cookies = manager.getCookie(url.toString())
         if (cookies.isNullOrBlank()) throw CarrierSessionRequired(ch)
         val builder = Request.Builder().url(url).header("Cookie",cookies)
             .header("Referer",if (site == WebSite.SF) "$origin/chn/sc/waybill/list" else "$origin/")
         if (body != null) {
             builder.post(body).header("Origin",origin)
-            if (site == WebSite.JD) {
+            if (site == WebSite.JD && order==null) {
                 builder.header("LOP-DN","logistics-mrd.jd.com")
                     .header("AppParams", """{"appid":158,"ticket_type":"m","biz":"express"}""")
                     .header("ClientInfo", """{"appName":"c2c","client":"m"}""")
-            } else builder.header("X-Requested-With","XMLHttpRequest")
+            } else if (order==null) builder.header("X-Requested-With","XMLHttpRequest")
             if (site == WebSite.HW) {
                 val csrf = cookies.split(';').map { it.trim() }.firstOrNull { it.startsWith("CSRF-TOKEN=") }
                     ?.substringAfter('=')
@@ -81,6 +93,7 @@ internal class WebParcelClient(
                 else -> result.str("code")
             }
             if (AccountPolicy.expired(ch,response.code,code,true)) throw CarrierSessionRequired(ch)
+            if (order!=null && code!="0") invalid()
             if (site == WebSite.SF) {
                 if (code != "0") invalid()
                 return result.optJSONObject("result") ?: invalid()
@@ -157,9 +170,16 @@ internal class WebParcelClient(
 
     private suspend fun storePage(page: Int, offset: String): List<JSONObject> {
         val data = when (site) {
-            WebSite.PDD -> if (page == 1) request("/orders.html",html=true) else {
+            WebSite.PDD -> {
+                if (page==1) {
+                    val html = request("/orders.html",html=true)
+                    val embedded = try { StoreParser.orders(ch,html) }
+                        catch (_: ApiFailure) { emptyList() }
+                    if (embedded.isNotEmpty()) return embedded
+                }
                 val body = JSONObject().put("type","all").put("page",page).put("size",20)
-                    .put("origin_host_name",site.api).put("scene","order_list_h5").put("offset",offset)
+                    .put("origin_host_name",site.api).put("scene","order_list_h5")
+                if (offset.isNotEmpty()) body.put("offset",offset)
                 request("/proxy/api/api/aristotle/order_list_v4",body.body())
             }
             WebSite.MI -> mi("order_list",mapOf("type" to "","pageindex" to page.toString()))
@@ -167,7 +187,7 @@ internal class WebParcelClient(
                 .put("queryHis",false).put("live",1).put("fromRN",true).put("sortType","DESC")
                 .put("optionalDataForEopRtn",JSONArray().put("shopBaseInfo"))
                 .put("optionalDataList",JSONArray().put("skuCodeTopicDTO")).body())
-            WebSite.SF, WebSite.JD -> error("快递渠道使用运单列表")
+            WebSite.SF, WebSite.JD, WebSite.ZTO -> error("快递渠道使用运单列表")
         }
         return StoreParser.orders(ch,data)
     }
@@ -181,9 +201,17 @@ internal class WebParcelClient(
             WebSite.HW -> request("/mcp/v2/order/queryOrderDetail",hwBody().put("orderCode",id).put("live",0)
                 .put("optionalDataList",JSONArray(listOf("orderDetail","orderDelivery","orderShipmentList","orderLogisticsList","orderLogList")))
                 .put("optionalDataForEopRtn",JSONArray(listOf("orderShipmentPackages","shippingTimeMsg"))).body())
-            WebSite.SF, WebSite.JD -> error("快递渠道使用运单号")
+            WebSite.SF, WebSite.JD, WebSite.ZTO -> error("快递渠道使用运单号")
         }
         return StoreParser.shipment(ch,json)
+    }
+
+    private suspend fun pddStations(): List<Parcel> {
+        val html = request("/mdkd/package",html=true)
+        val data = html.takeIf(StoreParser::hasStations)
+            ?: request("/proxy/api/api/express_trackbox/station/package",JSONObject().body())
+        if (!StoreParser.hasStations(data)) invalid()
+        return StoreParser.stations(data)
     }
 
     private suspend fun storeParcels(): List<Parcel> {
@@ -201,13 +229,17 @@ internal class WebParcelClient(
             offset = rows.last().str("offset","order_sn","orderSn")
             if (site == WebSite.PDD && rows.size < 20) break
         }
-        val stations = if (site == WebSite.PDD) StoreParser.stations(request("/mdkd/package",html=true)) else emptyList()
+        val stations = if (site == WebSite.PDD) try { pddStations() }
+            catch (e: ApiFailure) { if (orders.isEmpty()) throw e else emptyList() }
+            catch (e: IOException) { if (orders.isEmpty()) throw e else emptyList() }
+            else emptyList()
         val limit = if (site == WebSite.PDD) 5 else 6
         val active = orders.values.filter { !it.signed && it.mailNo.isEmpty() && it.statusCode != "WAIT_SEND" }
         for (order in active.take(limit)) {
             delay(500)
             try { orders[order.orderId] = shipment(order.orderId).enrich(order) }
             catch (_: IOException) { break }
+            catch (_: ApiFailure) { break }
         }
         return ParcelMerger.merge(orders.values + stations)
     }
@@ -215,13 +247,15 @@ internal class WebParcelClient(
     suspend fun verify() {
         when (site) {
             WebSite.JD -> jd.verify()
+            WebSite.ZTO -> error("中通使用 CarrierClient")
             WebSite.SF -> if (sfPage(1).optJSONArray("data") == null) invalid()
             else -> storePage(1,"")
         }
     }
 
     suspend fun parcels() = when (site) {
-        WebSite.JD -> jd.parcels()
+        WebSite.JD -> error("京东使用分列表缓存")
+        WebSite.ZTO -> error("中通使用 CarrierClient")
         WebSite.SF -> sfParcels()
         else -> storeParcels()
     }

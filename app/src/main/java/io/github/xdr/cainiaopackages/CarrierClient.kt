@@ -108,7 +108,13 @@ private class SessionCookies:CookieJar {
     }
 }
 class CarrierSessionRequired(val channel:Channel):Exception(channel.label+"登录已过期，请重新登录")
-class CarrierClient(private val c:Context,private val ch:Channel){
+class CarrierClient(private val c:Context,private val ch:Channel,
+                    private val website:android.webkit.CookieManager?=null,private val profileId:String?=null){
+    init { require(website==null || ch==Channel.ZTO) }
+    private fun checkProfile() {
+        if (profileId!=null && (WebAccounts.id(c,ch)!=profileId || SessionLedger.state(c,ch,profileId)==AccountState.EXPIRED))
+            throw CarrierSessionRequired(ch)
+    }
     private val base=when(ch){Channel.ZTO->"https://hdgateway.zto.com";Channel.YTO->"https://www.yto.net.cn";else->error("Unsupported channel")}
     private val ua="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
     private val jar=SessionCookies()
@@ -119,7 +125,8 @@ class CarrierClient(private val c:Context,private val ch:Channel){
     private var warmed=false
     private data class Reply(val json:Any,val token:String)
     private suspend fun request(path:String,body:Any?=null,query:Map<String,String> = emptyMap(),auth:Boolean=true,get:Boolean=false):Reply=withContext(Dispatchers.IO){
-        val credential=if(auth)CarrierCredentials.read(c,ch)?:throw CarrierSessionRequired(ch) else null
+        checkProfile()
+        val credential=if(auth && website==null)CarrierCredentials.read(c,ch)?:throw CarrierSessionRequired(ch) else null
         if(credential!=null){
             if(SessionLedger.state(c,ch,credential.id)==AccountState.EXPIRED)throw CarrierSessionRequired(ch)
             if(activeAccount!=null&&activeAccount!=credential.id)throw CarrierSessionRequired(ch)
@@ -130,9 +137,16 @@ class CarrierClient(private val c:Context,private val ch:Channel){
         val builder=Request.Builder().url(url).header("User-Agent",ua).header("Accept","application/json, text/plain, */*")
             .header("Referer",if(ch==Channel.ZTO)"https://www.zto.com/" else "$base/")
         if(ch==Channel.YTO)builder.header("source","PC")
+        if (auth && website!=null) {
+            check(url.isHttps && url.host==WebSite.ZTO.api && url.port==443)
+            val cookies=website.getCookie(url.toString())
+            if(cookies.isNullOrBlank())throw CarrierSessionRequired(ch)
+            builder.header("Cookie",cookies)
+        }
         if(credential!=null)builder.header(if(ch==Channel.ZTO)"x-token" else "jwt-token",credential.token)
         if(get)builder.get() else builder.post((body?.toString()?: "").toRequestBody(if(body!=null)media else null))
         http.newCall(builder.build()).awaitResponse().use{r->
+            checkProfile()
             if(credential!=null&&CarrierCredentials.load(c,ch)?.id!=credential.id)throw CarrierSessionRequired(ch)
             if(AccountPolicy.expired(ch,r.code,"",auth)){
                 credential?.let{SessionLedger.record(c,ch,it.id,AccountState.EXPIRED)}
@@ -235,11 +249,21 @@ class CarrierClient(private val c:Context,private val ch:Channel){
         }
         throw ApiFailure(ch.label+"分页不完整，请重试")
     }
+    private fun ztoPage(start:String,end:String,page:Int,sent:Boolean)=JSONObject()
+        .put("startTime",start).put("endTime",end).put("keyword","").put("pageIndex",page).put("pageSize",50)
+        .apply{if(!sent){put("statusList",JSONArray());put("contactLabelValues",JSONArray());put("loadMore",false)}}
+
+    suspend fun verifyWebsite() {
+        require(ch==Channel.ZTO && website!=null)
+        val now=ZonedDateTime.now(ZoneId.of("Asia/Shanghai"))
+        val fmt=DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss",Locale.ROOT)
+        page(request("/Order_GetReceiveList",ztoPage(now.minusDays(1).format(fmt),now.format(fmt),1,false)).json)
+    }
     suspend fun parcels(days:Int=180):List<Parcel>{
-        val current=CarrierCredentials.read(c,ch)?:throw CarrierSessionRequired(ch)
-        if(activeAccount==null&&ch==Channel.YTO)jar.restore((base+"/").toHttpUrl(),current.cookies)
-        activeAccount=current.id
         if(ch==Channel.YTO){
+            val current=CarrierCredentials.read(c,ch)?:throw CarrierSessionRequired(ch)
+            if(activeAccount==null)jar.restore((base+"/").toHttpUrl(),current.cookies)
+            activeAccount=current.id
             val receive=fetch("/ec/order/queryRecieveOrderListByDc",false){page->JSONObject().put("pageNo",page).put("limit",50).put("receiverPhone",current.phone)}
             val sent=fetch("/ec/order/orderList",true){page->JSONObject().put("pageNo",page).put("limit",50).put("flag",0)}
             return receive+sent
@@ -249,20 +273,30 @@ class CarrierClient(private val c:Context,private val ch:Channel){
         val range=days.coerceIn(1,180)
         for(window in 0 until (range+59)/60)for(sent in listOf(false,true)){
             val items=fetch(if(sent)"/Order_GetList" else "/Order_GetReceiveList",sent){page->
-                JSONObject().put("startTime",now.minusDays(minOf(range.toLong(),(window+1)*60L)).format(fmt)).put("endTime",now.minusDays(window*60L).format(fmt))
-                    .put("keyword","").put("pageIndex",page).put("pageSize",50).apply{
-                        if(!sent){put("statusList",JSONArray());put("contactLabelValues",JSONArray());put("loadMore",false)}
-                    }
+                ztoPage(now.minusDays(minOf(range.toLong(),(window+1)*60L)).format(fmt),
+                    now.minusDays(window*60L).format(fmt),page,sent)
             }
             items.forEach{result.putIfAbsent(it.id,it)}
         }
         return result.values.toList()
     }
-    suspend fun trace(mailNo:String):Trace{
-        val nodes=if(ch==Channel.ZTO){
+    suspend fun trace(mailNo:String,publicOnly:Boolean=false):Trace{
+        if(ch==Channel.ZTO && !publicOnly){
             val detail=request("/getOrderBillDetailForPC",JSONObject().put("billCode",mailNo)).json as? JSONObject?:JSONObject()
-            val result=obj(detail.opt("result"));val info=obj(result.opt("orderDetailInfo"))
-            CarrierParser.ztoNodes(array(info.opt("traces")).ifEmpty{array(result.opt("traces"))})
+            val result=CarrierParser.ztoDetail(obj(detail.opt("result")))
+            if(result.nodes.isNotEmpty()) return result
+            val fallback=try { trace(mailNo,publicOnly=true).nodes }
+                catch (_:ApiFailure){emptyList()}
+                catch (_:java.io.IOException){emptyList()}
+            return result.copy(nodes=fallback)
+        }
+        val nodes=if(ch==Channel.ZTO){
+            val body=JSONObject().put("items",JSONArray().put(JSONObject().put("billCode",mailNo)))
+            val reply=request("/batchGetTrace",body,auth=false).json
+            val items=if(reply is JSONArray) array(reply) else try { page(reply).items } catch (_:ApiFailure){emptyList()}
+            val first=items.firstOrNull{it.str("billCode").isBlank()||it.str("billCode").equals(mailNo,true)}
+            val result=obj((reply as? JSONObject)?.opt("result"))
+            CarrierParser.ztoNodes(array(first?.opt("traces")).ifEmpty{array(result.opt("traces"))})
         }else{
             val reply=request("/ec/order/gwWaybillInfoList",JSONArray().put(mailNo),auth=false).json
             val containers=if(reply is JSONArray)array(reply) else {

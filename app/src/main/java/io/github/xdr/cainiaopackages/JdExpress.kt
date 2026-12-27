@@ -5,7 +5,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 
-/** Only the logged-in user's incoming express parcels, never the mall order history. */
+/** JD Express incoming parcels. Mall orders use a separate read-only API. */
 internal object JdExpress {
     private val waybill = Regex("""(JD[A-Z0-9]{6,28})(?:-[0-9]+(?:-[0-9]+)*-?)?""")
     private val statuses = mapOf(
@@ -34,7 +34,11 @@ internal object JdExpress {
         val station = obj(shipment.opt("endStation"))
         val staff = obj(station.opt("staffInfo"))
         val goods = array(row.opt("goodsInfos")).firstOrNull()
-        val image = array(row.opt("cargoInfos")).firstOrNull()?.str("imageUrl").orEmpty()
+        val shot = array(row.opt("attachmentInfos")).firstOrNull { it.str("attachmentType") == "pickUp" }
+        val photo = array(shot?.opt("cusAttachmentInfoDtoList")).firstOrNull { it.str("fileFormatType") == "2" }
+        val image = listOf(array(row.opt("cargoInfos")).firstOrNull()?.str("imageUrl"),
+            photo?.optJSONArray("attachmentUrlList")?.optString(0),shot?.str("attachmentUrl"))
+            .firstNotNullOfOrNull { ParcelParser.safeImage(it.orEmpty()).ifBlank { null } }.orEmpty()
         val receiver = obj(row.opt("consigneeInfo"))
         val signed = Logistics.signed(status,code)
         val ready = !signed && code == "ARRIVED"
@@ -48,7 +52,7 @@ internal object JdExpress {
         return Parcel(
             mailNo=number, company=Channel.JD.title, status=status, statusCode=code,
             channels=setOf(Channel.JD), source="JD", sourceName="京东", sourceIcon="RECEIVE",
-            title=goods?.str("goodsName").orEmpty(), image=ParcelParser.safeImage(image),
+            title=goods?.str("goodsName").orEmpty(), image=image,
             createdAt=CarrierParser.time(info.str("createTime","orderCreateTime")),
             updated=first(end,updated), signedAt=end,
             eta=if (signed || ready || code=="REFUSED") "" else CarrierParser.time(shipment.str("planDeliveryTime","originalPromiseTime")),
@@ -59,11 +63,13 @@ internal object JdExpress {
         )
     }
 
-    fun page(response: JSONObject): List<Parcel> {
+    fun page(response: JSONObject): List<JdRow> {
         val rows = response.optJSONObject("packageReceiveData")?.optJSONArray("orderInfos")
             ?: throw ApiFailure("京东未返回快递收件列表，请检查登录或验证要求")
         return (0 until rows.length()).map { index ->
-            rows.optJSONObject(index)?.let(::parcel) ?: throw ApiFailure("京东快递列表格式异常，已保留原缓存")
+            val raw = rows.optJSONObject(index) ?: throw ApiFailure("京东快递列表格式异常")
+            val p = parcel(raw) ?: throw ApiFailure("京东快递列表格式异常，已保留原缓存")
+            JdRow(p,JdOrders.references(raw))
         }
     }
 
@@ -83,7 +89,7 @@ internal object JdExpress {
 internal class JdExpressClient(private val post: suspend (String, JSONArray) -> JSONObject) {
     private val pageSize = 20
 
-    private suspend fun page(number: Int): List<Parcel> {
+    private suspend fun page(number: Int): List<JdRow> {
         val body = JSONObject().put("operator","")
             .put("channelInfo",JSONObject().put("versionRequest",0).put("orderMedium","JD-H5").put("businessEntry","800"))
             .put("baseCondition",JSONObject().put("searchTypeList",JSONArray().put(1)))
@@ -103,25 +109,34 @@ internal class JdExpressClient(private val post: suspend (String, JSONArray) -> 
         return Trace(company=Channel.JD.title,nodes=JdExpress.nodes(json))
     }
 
-    suspend fun parcels(): List<Parcel> {
-        val items = linkedMapOf<String,Parcel>()
+    suspend fun courier(no: String): Shipment {
+        val number = JdExpress.traceNumber(no) ?: return Shipment()
+        val body = JSONObject().put("waybillCode",number).put("pin","")
+        val data = obj(post("/order/queryStaffInfoFromTrace",JSONArray().put(body)).opt("data"))
+        return Shipment(courier=data.str("staffName"),phone=data.str("phone"))
+    }
+
+    suspend fun parcels(): List<Parcel> = entries().map { it.parcel }
+
+    suspend fun entries(): List<JdRow> {
+        val items = linkedMapOf<String,JdRow>()
         for (number in 1..3) {
             if (number > 1) delay(500)
             val rows = page(number)
             val before = items.size
-            for (p in rows.take(pageSize)) items.putIfAbsent(p.id,p)
+            for (row in rows.take(pageSize)) items.putIfAbsent(row.parcel.id,row)
             if (rows.isNotEmpty() && items.size == before)
                 throw ApiFailure("京东分页重复，已保留原缓存")
             if (rows.size < pageSize) break
         }
         // Limit optional enrichment. Authentication and cancellation must still propagate.
-        val active = items.values.filter { !it.signed && it.statusCode != "REFUSED" && JdExpress.traceNumber(it.mailNo) != null }
+        val active = items.values.map { it.parcel }.filter { !it.signed && it.statusCode != "REFUSED" && JdExpress.traceNumber(it.mailNo) != null }
         for ((index,p) in active.take(5).withIndex()) {
             if (index > 0) delay(300)
             val first = try { trace(p.mailNo).nodes.firstOrNull() }
             catch (_: IOException) { break }
             catch (_: ApiFailure) { break }
-            if (first != null) items[p.id] = p.copy(latest=first.text,updated=first.time.ifBlank { p.updated })
+            if (first != null) items[p.id] = items.getValue(p.id).copy(parcel=p.copy(latest=first.text,updated=first.time.ifBlank { p.updated }))
         }
         return items.values.toList()
     }

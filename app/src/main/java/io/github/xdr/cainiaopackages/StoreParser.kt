@@ -4,9 +4,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 
-internal data class Shipment(
+@kotlinx.serialization.Serializable
+data class Shipment(
     val mailNo: String = "", val company: String = "", val nodes: List<TraceNode> = emptyList(),
-    val courier: String = "", val phone: String = "", val eta: String = "", val pickup: String = ""
+    val courier: String = "", val phone: String = "", val eta: String = "", val pickup: String = "",
+    val station: String = "", val stationAddress: String = ""
 ) {
     fun enrich(p: Parcel): Parcel {
         val latest = nodes.firstOrNull()
@@ -18,7 +20,8 @@ internal data class Shipment(
             eta=if (ready || p.signed) "" else first(eta,p.eta),
             status=if (ready) "待取件" else p.status, statusCode=if (ready) "ARRIVED" else p.statusCode,
             pickup=if (ready) first(pickup,p.pickup,PickupText.code(text)) else "",
-            station=first(p.station,if (ready) PickupText.station(text) else ""))
+            stationAddress=first(stationAddress,p.stationAddress),
+            station=first(station,p.station,if (ready) PickupText.station(text) else ""))
     }
 }
 
@@ -129,6 +132,8 @@ internal object StoreParser {
             source=ch.name, sourceName=ch.title, sourceIcon="RECEIVE", channels=setOf(ch),
             createdAt=created, updated=first(completed,created), signedAt=if (code=="SIGNED") completed else "")
     }
+
+    fun hasStations(json: JSONObject) = find(json,"combine_list") is JSONArray
 
     fun stations(json: JSONObject): List<Parcel> = buildList {
         for (group in array(find(json,"combine_list"))) for (item in array(group.opt("combine_track_list"))) {

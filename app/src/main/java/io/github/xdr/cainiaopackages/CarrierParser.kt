@@ -19,6 +19,14 @@ object CarrierParser {
     private fun ztoText(t:JSONObject):String = first(t.str("traceDescText","originalDesc"),
         array(t.opt("traceDesc")).joinToString(""){it.str("value")},
         t.str("traceDesc","description","desc","content","remark","simplifiedDescText","traceTypeDesc"))
+    internal fun ztoDetail(result:JSONObject):Trace {
+        val info=obj(result.opt("orderDetailInfo"))
+        val pick=obj(info.opt("pickAgent"))
+        val detail=Shipment(pickup=PickupText.clean(pick.str("pickCode")),station=pick.str("agentName"),
+            stationAddress=pick.str("agentAddress"))
+        val nodes=ztoNodes(array(info.opt("traces")).ifEmpty{array(result.opt("traces"))})
+        return Trace(Channel.ZTO.title,nodes=nodes,shipment=detail.takeUnless{it==Shipment()})
+    }
     fun ztoNodes(items:List<JSONObject>)=items.mapNotNull{t->
         ztoText(t).takeIf{it.isNotBlank()}?.let{TraceNode(time(t.str("traceTime","time","scanTime")),it)}
     }.distinct().sortedByDescending{it.time}

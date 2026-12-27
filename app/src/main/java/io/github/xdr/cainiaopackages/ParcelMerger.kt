@@ -4,9 +4,9 @@ import java.util.Locale
 
 /** Merge copies for display. The per-account files always contain the original records. */
 object ParcelMerger {
-    private val shops = setOf("拼多多","小米商城","华为商城","丰巢快递")
+    private val shops = setOf("拼多多","小米商城","华为商城","丰巢快递","京东商城")
     private fun generic(title: String) = title.isBlank() || title.startsWith("顺丰 尾号 ") ||
-        title.endsWith("的包裹") || title in setOf("拼多多订单","小米商城订单","华为商城订单")
+        title.endsWith("的包裹") || title in setOf("拼多多订单","小米商城订单","华为商城订单","京东订单")
 
     private fun combine(a: Parcel, b: Parcel): Parcel {
         val winner = when {
